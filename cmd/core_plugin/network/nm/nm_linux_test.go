@@ -913,3 +913,92 @@ func TestCleanupVlanConfigs(t *testing.T) {
 		})
 	}
 }
+
+func setupUnmanagedMlx5Sysfs(t *testing.T, iface string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(nic.OverrideSysfsRoot(root))
+	for _, bdf := range []string{"0001:03:00.0", "0001:03:00.1"} {
+		devDir := filepath.Join(root, "devices", "pci", bdf)
+		if err := os.MkdirAll(devDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "vendor"), []byte("0x15b3\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/vendor) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "device"), []byte("0x1025\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/device) failed: %v", devDir, err)
+		}
+		busDir := filepath.Join(root, "bus", "pci", "devices")
+		if err := os.MkdirAll(busDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", busDir, err)
+		}
+		if err := os.Symlink(devDir, filepath.Join(busDir, bdf)); err != nil {
+			t.Fatalf("os.Symlink(%q) failed: %v", bdf, err)
+		}
+	}
+	netDir := filepath.Join(root, "class", "net", iface)
+	if err := os.MkdirAll(netDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", netDir, err)
+	}
+	if err := os.Symlink(filepath.Join(root, "devices", "pci", "0001:03:00.0"), filepath.Join(netDir, "device")); err != nil {
+		t.Fatalf("os.Symlink(%q/device) failed: %v", iface, err)
+	}
+}
+
+func TestRollbackUnmanagedMlx5Active(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	setupUnmanagedMlx5Sysfs(t, "enP1s3f0np0")
+
+	rm := &runMock{
+		callback: func(ctx context.Context, opts run.Options) (*run.Result, error) {
+			return &run.Result{}, nil
+		},
+	}
+	oldRunClient := run.Client
+	oldLookPath := execLookPath
+	run.Client = rm
+	execLookPath = func(string) (string, error) { return "nmcli", nil }
+	t.Cleanup(func() {
+		run.Client = oldRunClient
+		execLookPath = oldLookPath
+	})
+
+	svc := &serviceNetworkManager{
+		configDir: filepath.Join(t.TempDir(), "NetworkManager", "config"),
+	}
+	if err := os.MkdirAll(svc.configDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", svc.configDir, err)
+	}
+	roceFile := svc.configFilePath("enP1s3f0np0")
+	managedFile := svc.configFilePath("eth1")
+	for _, f := range []string{roceFile, managedFile} {
+		if err := os.WriteFile(f, []byte("[connection]\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q) failed: %v", f, err)
+		}
+	}
+
+	opts := service.NewOptions(nil, []*nic.Configuration{
+		{Index: 1, Interface: &ethernet.Interface{NameOp: func() string { return "eth1" }}},
+		{Index: 2, Interface: &ethernet.Interface{NameOp: func() string { return "enP1s3f0np0" }}},
+	})
+
+	rolledBack, err := svc.Rollback(t.Context(), opts, true)
+	if err != nil {
+		t.Fatalf("Rollback(active=true) failed: %v", err)
+	}
+	if !rolledBack {
+		t.Errorf("Rollback(active=true) = false, want true")
+	}
+	if file.Exists(roceFile, file.TypeFile) {
+		t.Errorf("Rollback(active=true) kept unmanaged mlx5 profile %q", roceFile)
+	}
+	if !file.Exists(managedFile, file.TypeFile) {
+		t.Errorf("Rollback(active=true) removed managed secondary profile %q", managedFile)
+	}
+	if len(rm.called) != 0 {
+		t.Errorf("Rollback(active=true) invoked commands %v, want none", rm.called)
+	}
+}

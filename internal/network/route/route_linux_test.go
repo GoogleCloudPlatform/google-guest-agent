@@ -19,11 +19,16 @@ package route
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/cfg"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/address"
+	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/ethernet"
+	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/nic"
+	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/service"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/run"
 	"github.com/google/go-cmp/cmp"
 )
@@ -916,4 +921,66 @@ func TestRemoveRoutes(t *testing.T) {
 
 	}
 
+}
+
+func TestSetupSkipsUnmanagedMlx5(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	root := t.TempDir()
+	t.Cleanup(nic.OverrideSysfsRoot(root))
+	for _, bdf := range []string{"0001:03:00.0", "0001:03:00.1"} {
+		devDir := filepath.Join(root, "devices", "pci", bdf)
+		if err := os.MkdirAll(devDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "vendor"), []byte("0x15b3\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/vendor) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "device"), []byte("0x1025\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/device) failed: %v", devDir, err)
+		}
+		busDir := filepath.Join(root, "bus", "pci", "devices")
+		if err := os.MkdirAll(busDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", busDir, err)
+		}
+		if err := os.Symlink(devDir, filepath.Join(busDir, bdf)); err != nil {
+			t.Fatalf("os.Symlink(%q) failed: %v", bdf, err)
+		}
+	}
+	netDir := filepath.Join(root, "class", "net", "enP1s3f0np0")
+	if err := os.MkdirAll(netDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", netDir, err)
+	}
+	if err := os.Symlink(filepath.Join(root, "devices", "pci", "0001:03:00.0"), filepath.Join(netDir, "device")); err != nil {
+		t.Fatalf("os.Symlink(enP1s3f0np0/device) failed: %v", err)
+	}
+
+	var called []string
+	oldRunner := run.Client
+	run.Client = &mockRunner{
+		callback: func(ctx context.Context, opts run.Options) (*run.Result, error) {
+			called = append(called, fmt.Sprintf("%s %s", opts.Name, strings.Join(opts.Args, " ")))
+			return &run.Result{}, nil
+		},
+	}
+	t.Cleanup(func() { run.Client = oldRunner })
+
+	opts := service.NewOptions(nil, []*nic.Configuration{
+		{
+			Index: 1,
+			Interface: &ethernet.Interface{
+				NameOp: func() string { return "enP1s3f0np0" },
+			},
+			ExtraAddresses: &address.ExtraAddresses{},
+		},
+	})
+
+	lc := &linuxClient{}
+	if err := lc.Setup(t.Context(), opts); err != nil {
+		t.Fatalf("Setup(unmanaged mlx5) failed: %v", err)
+	}
+	if len(called) != 0 {
+		t.Errorf("Setup(unmanaged mlx5) invoked commands %v, want none", called)
+	}
 }
