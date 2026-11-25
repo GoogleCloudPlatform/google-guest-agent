@@ -27,6 +27,8 @@ import (
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/address"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/ethernet"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/nic"
+	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/route"
+	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/service"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/reg"
 	"golang.org/x/sys/windows/registry"
 )
@@ -37,13 +39,23 @@ const (
 	registryAddressKey = reg.GCEKeyBase + `\ForwardedIps`
 )
 
+var (
+	// routeSetup is the function that sets up the routes.
+	routeSetup = route.Setup
+)
+
 // managerSetup is the windows entry point for the network management.
-func managerSetup(_ context.Context, nics []*nic.Configuration, _ networkChanged) error {
+func managerSetup(ctx context.Context, nics []*nic.Configuration, _ networkChanged) error {
 	for _, nicConfig := range nics {
 		if err := nicSetup(nicConfig); err != nil {
 			galog.Errorf("Failed to setup NIC %d: %v", nicConfig.Index, err)
 		}
 	}
+
+	if err := routeSetup(ctx, service.NewOptions(nil, nics)); err != nil {
+		return fmt.Errorf("failed to setup routes: %w", err)
+	}
+
 	return nil
 }
 
@@ -62,7 +74,8 @@ func nicSetup(nicConfig *nic.Configuration) error {
 	// These are the IP addresses that we want to be present on the NIC. We'll
 	// filter out addresses that are already present and only add the delta ones.
 	//
-	// Note: Not considering IPaliases as it's not supported on Windows.
+	// Note: Not considering IPAliases here as alias routes are managed via
+	// routeSetup rather than unicast NIC addresses.
 	wantedIPs := address.MergeIPAddressMap(extra.ForwardedIPs, extra.TargetInstanceIPs)
 
 	iface := nicConfig.Interface
