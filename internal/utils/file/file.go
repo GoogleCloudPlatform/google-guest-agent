@@ -191,11 +191,17 @@ func Exists(fpath string, ftype Type) bool {
 	return false
 }
 
-// SaferWriteFile writes to a temporary file and then replaces the expected
-// output file.
-// This prevents other processes from reading partial content while the writer
-// is still writing.
+// SaferWriteFile writes content to a temporary file in outputFile's directory,
+// syncs it, and renames it over outputFile so readers do not observe partial
+// writes.
+//
+// outputFile's parent directory and its ancestors are resolved by path and must
+// be trusted (not writable by opts.Owner or other untrusted users).
 func SaferWriteFile(ctx context.Context, content []byte, outputFile string, opts Options) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	dir := filepath.Dir(outputFile)
 	name := filepath.Base(outputFile)
 
@@ -207,20 +213,53 @@ func SaferWriteFile(ctx context.Context, content []byte, outputFile string, opts
 	if err != nil {
 		return fmt.Errorf("unable to create temporary file under %q: %w", dir, err)
 	}
+	tmpName := tmp.Name()
+	var closed, renamed bool
+	defer func() {
+		if !closed {
+			if err := tmp.Close(); err != nil {
+				galog.Warnf("Failed to close temporary file %q: %v", tmpName, err)
+			}
+		}
+		if !renamed {
+			if err := os.Remove(tmpName); err != nil {
+				galog.Warnf("Failed to remove temporary file %q: %v", tmpName, err)
+			}
+		}
+	}()
 
-	if err := os.Chmod(tmp.Name(), opts.Perm); err != nil {
-		return fmt.Errorf("unable to set permissions on temporary file %q: %w", dir, err)
+	if _, err := tmp.Write(content); err != nil {
+		return fmt.Errorf("writing temporary file: %w", err)
 	}
 
+	if opts.Owner != nil {
+		if err := tmp.Chown(opts.Owner.UID, opts.Owner.GID); err != nil {
+			return fmt.Errorf("setting ownership of temporary file: %w", err)
+		}
+	}
+
+	if err := tmp.Chmod(opts.Perm); err != nil {
+		return fmt.Errorf("setting permissions on temporary file: %w", err)
+	}
+
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("syncing temporary file: %w", err)
+	}
+
+	closed = true
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("failed to close temporary file: %w", err)
+		return fmt.Errorf("closing temporary file: %w", err)
 	}
 
-	if err := WriteFile(ctx, content, tmp.Name(), opts); err != nil {
-		return fmt.Errorf("unable to write to a temporary file %q: %w", tmp.Name(), err)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	return os.Rename(tmp.Name(), outputFile)
+	if err := os.Rename(tmpName, outputFile); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 // WriteFile creates parent directories if required and writes content to the

@@ -18,6 +18,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -327,7 +328,8 @@ func TestUnpackTARGZFileTraversal(t *testing.T) {
 }
 
 func TestSaferWriteFile(t *testing.T) {
-	f := filepath.Join(t.TempDir(), "file")
+	dir := t.TempDir()
+	f := filepath.Join(dir, "file")
 	want := "test-data"
 
 	if err := SaferWriteFile(context.Background(), []byte(want), f, Options{Perm: 0644}); err != nil {
@@ -350,6 +352,167 @@ func TestSaferWriteFile(t *testing.T) {
 	// Windows will always return 0666 for all files.
 	if runtime.GOOS != "windows" && i.Mode().Perm() != 0644 {
 		t.Errorf("SaferWriteFile(%s) set incorrect permissions, os.Stat(%s) = %o, want %o", f, f, i.Mode().Perm(), 0o644)
+	}
+
+	if diff := cmp.Diff([]string{"file"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", f, dir, diff)
+	}
+}
+
+func TestSaferWriteFileOverwritesExisting(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "file")
+	if err := os.WriteFile(f, []byte("old-data"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", f, err)
+	}
+
+	want := "new-data"
+	if err := SaferWriteFile(t.Context(), []byte(want), f, Options{Perm: 0644}); err != nil {
+		t.Fatalf("SaferWriteFile(%q) = %v, want nil", f, err)
+	}
+
+	got, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", f, err)
+	}
+	if string(got) != want {
+		t.Errorf("os.ReadFile(%q) = %q, want %q", f, got, want)
+	}
+
+	info, err := os.Stat(f)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) = %v", f, err)
+	}
+	// Windows always returns 0666 for regular files.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0644 {
+		t.Errorf("os.Stat(%q).Mode().Perm() = %o, want %o", f, info.Mode().Perm(), 0o644)
+	}
+
+	if diff := cmp.Diff([]string{"file"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", f, dir, diff)
+	}
+}
+
+func dirEntryNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) = %v", dir, err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestSaferWriteFileWithOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Chown is not supported on Windows")
+	}
+
+	f := filepath.Join(t.TempDir(), "file")
+	opts := Options{
+		Perm:  0600,
+		Owner: &GUID{UID: os.Getuid(), GID: os.Getgid()},
+	}
+	if err := SaferWriteFile(t.Context(), []byte("owned-data"), f, opts); err != nil {
+		t.Fatalf("SaferWriteFile(%q) = %v, want nil", f, err)
+	}
+
+	got, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", f, err)
+	}
+	if string(got) != "owned-data" {
+		t.Errorf("os.ReadFile(%q) = %q, want %q", f, got, "owned-data")
+	}
+}
+
+func TestSaferWriteFileMkdirError(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("file"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", blocker, err)
+	}
+
+	target := filepath.Join(blocker, "target")
+	if err := SaferWriteFile(t.Context(), []byte("data"), target, Options{Perm: 0600}); err == nil {
+		t.Fatalf("SaferWriteFile(%q) = nil, want mkdir error", target)
+	}
+}
+
+func TestSaferWriteFileCreateTempError(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bad\x00name")
+	if err := SaferWriteFile(t.Context(), []byte("data"), target, Options{Perm: 0600}); err == nil {
+		t.Fatalf("SaferWriteFile(%q) = nil, want create temp error", target)
+	}
+
+	if gotNames := dirEntryNames(t, dir); len(gotNames) != 0 {
+		t.Errorf("SaferWriteFile(%q) left entries %v in %q, want empty", target, gotNames, dir)
+	}
+}
+
+func TestSaferWriteFileCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("existing"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", target, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := SaferWriteFile(ctx, []byte("new-data"), target, Options{Perm: 0600})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("SaferWriteFile(%q) = %v, want %v", target, err, context.Canceled)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", target, err)
+	}
+	if string(got) != "existing" {
+		t.Errorf("os.ReadFile(%q) = %q, want %q", target, got, "existing")
+	}
+
+	if diff := cmp.Diff([]string{"target"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", target, dir, diff)
+	}
+}
+
+func TestSaferWriteFileCleansUpTempOnRenameError(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "target")
+	if err := os.Mkdir(blocker, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) = %v", blocker, err)
+	}
+
+	err := SaferWriteFile(t.Context(), []byte("data"), blocker, Options{Perm: 0600})
+	var linkErr *os.LinkError
+	if !errors.As(err, &linkErr) {
+		t.Fatalf("SaferWriteFile(%q) = %v, want *os.LinkError", blocker, err)
+	}
+
+	if diff := cmp.Diff([]string{"target"}, dirEntryNames(t, dir)); diff != "" {
+		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", blocker, dir, diff)
+	}
+}
+
+func TestSaferWriteFileCleansUpTempOnChownError(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("skipping non-root chown failure test when running as root")
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	opts := Options{Perm: 0600, Owner: &GUID{UID: 0, GID: 0}}
+	if err := SaferWriteFile(t.Context(), []byte("data"), target, opts); err == nil {
+		t.Fatalf("SaferWriteFile(%q, Owner={0,0}) = nil, want error", target)
+	}
+
+	if gotNames := dirEntryNames(t, dir); len(gotNames) != 0 {
+		t.Errorf("SaferWriteFile(%q) left entries %v in %q, want empty", target, gotNames, dir)
 	}
 }
 
