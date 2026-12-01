@@ -711,3 +711,350 @@ func TestWriteSSHKeysPinnedDeprovisionUnlinksDanglingSymlinkSSHDir(t *testing.T)
 		t.Errorf("os.Lstat(%q) = %v, want dangling symlink removed", sshLink, err)
 	}
 }
+
+func TestIsAllowedAuthorizedKeysOwner(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileUID  uint32
+		fileMode uint32
+		wantUID  int
+		want     bool
+	}{
+		{
+			name:     "user_owned_0600",
+			fileUID:  1001,
+			fileMode: 0600,
+			wantUID:  1001,
+			want:     true,
+		},
+		{
+			name:     "user_owned_0644",
+			fileUID:  1001,
+			fileMode: 0644,
+			wantUID:  1001,
+			want:     true,
+		},
+		{
+			name:     "root_owned_world_readable_0644",
+			fileUID:  0,
+			fileMode: 0644,
+			wantUID:  1001,
+			want:     true,
+		},
+		{
+			name:     "root_owned_secret_0600_rejected",
+			fileUID:  0,
+			fileMode: 0600,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "root_owned_group_readable_0640_rejected",
+			fileUID:  0,
+			fileMode: 0640,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "root_owned_0600_for_root_user",
+			fileUID:  0,
+			fileMode: 0600,
+			wantUID:  0,
+			want:     true,
+		},
+		{
+			name:     "other_user_owned_0644_rejected",
+			fileUID:  1002,
+			fileMode: 0644,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "user_owned_group_writable_0660_rejected",
+			fileUID:  1001,
+			fileMode: 0660,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "user_owned_world_writable_0666_rejected",
+			fileUID:  1001,
+			fileMode: 0666,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "root_owned_group_writable_0664_rejected",
+			fileUID:  0,
+			fileMode: 0664,
+			wantUID:  1001,
+			want:     false,
+		},
+		{
+			name:     "root_owned_world_writable_0666_rejected",
+			fileUID:  0,
+			fileMode: 0666,
+			wantUID:  0,
+			want:     false,
+		},
+		{
+			name:     "negative_uid_user_owned_rejected",
+			fileUID:  1001,
+			fileMode: 0600,
+			wantUID:  -1,
+			want:     false,
+		},
+		{
+			name:     "negative_uid_root_secret_rejected",
+			fileUID:  0,
+			fileMode: 0600,
+			wantUID:  -1,
+			want:     false,
+		},
+		{
+			name:     "negative_uid_root_world_readable_rejected",
+			fileUID:  0,
+			fileMode: 0644,
+			wantUID:  -1,
+			want:     false,
+		},
+		{
+			name:     "uid_uint32_truncation_rejected",
+			fileUID:  1,
+			fileMode: 0600,
+			wantUID:  (1 << 32) + 1,
+			want:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isAllowedAuthorizedKeysOwner(tc.fileUID, tc.fileMode, tc.wantUID)
+			if got != tc.want {
+				t.Errorf("isAllowedAuthorizedKeysOwner(%d, %#o, %d) = %t, want %t", tc.fileUID, tc.fileMode, tc.wantUID, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateSSHKeysRejectsSymlinkFile(t *testing.T) {
+	initTestSudoersConfig(t)
+	base := t.TempDir()
+	secretPath := filepath.Join(base, "target_file")
+	const secretContent = "existing-target-content\n"
+	if err := os.WriteFile(secretPath, []byte(secretContent), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", secretPath, err)
+	}
+
+	homeDir := filepath.Join(base, "alice")
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
+	}
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.Symlink(secretPath, akPath); err != nil {
+		t.Fatalf("os.Symlink(%q, %q) = %v", secretPath, akPath, err)
+	}
+
+	u := &accounts.User{Username: "alice", HomeDir: homeDir, UID: "-1", GID: "-1"}
+	if err := updateSSHKeys(t.Context(), u, []string{"ssh-ed25519 AAAA key1"}); err == nil {
+		t.Fatalf("updateSSHKeys() = nil, want error for symlinked authorized_keys")
+	}
+
+	info, err := os.Lstat(akPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q) = %v", akPath, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("authorized_keys was replaced (mode %v), want original symlink untouched", info.Mode())
+	}
+	gotSecret, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", secretPath, err)
+	}
+	if string(gotSecret) != secretContent {
+		t.Errorf("secret file = %q, want %q", string(gotSecret), secretContent)
+	}
+}
+
+func TestUpdateSSHKeysRejectsFIFO(t *testing.T) {
+	initTestSudoersConfig(t)
+	homeDir := filepath.Join(t.TempDir(), "alice")
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
+	}
+	fifoPath := filepath.Join(sshDir, "authorized_keys")
+	if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatalf("unix.Mkfifo(%q) = %v", fifoPath, err)
+	}
+
+	u := &accounts.User{Username: "alice", HomeDir: homeDir, UID: "-1", GID: "-1"}
+	if err := updateSSHKeys(t.Context(), u, []string{"ssh-ed25519 AAAA key1"}); err == nil {
+		t.Fatalf("updateSSHKeys() = nil, want error for FIFO authorized_keys")
+	}
+	info, err := os.Lstat(fifoPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q) = %v", fifoPath, err)
+	}
+	if info.Mode()&os.ModeNamedPipe == 0 {
+		t.Errorf("os.Lstat(%q) mode = %v, want named pipe untouched", fifoPath, info.Mode())
+	}
+}
+
+func TestUpdateSSHKeysRejectsHardlink(t *testing.T) {
+	initTestSudoersConfig(t)
+	base := t.TempDir()
+	secretPath := filepath.Join(base, "linked_file")
+	const wantContent = "existing-link-content\n"
+	if err := os.WriteFile(secretPath, []byte(wantContent), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", secretPath, err)
+	}
+
+	homeDir := filepath.Join(base, "alice")
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v", sshDir, err)
+	}
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.Link(secretPath, akPath); err != nil {
+		t.Fatalf("os.Link(%q, %q) = %v", secretPath, akPath, err)
+	}
+
+	u := &accounts.User{Username: "alice", HomeDir: homeDir, UID: "-1", GID: "-1"}
+	if err := updateSSHKeys(t.Context(), u, []string{"ssh-ed25519 AAAA key1"}); err == nil {
+		t.Fatalf("updateSSHKeys() = nil, want error for hardlinked authorized_keys")
+	}
+	srcInfo, err := os.Lstat(secretPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q) = %v", secretPath, err)
+	}
+	akInfo, err := os.Lstat(akPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q) = %v", akPath, err)
+	}
+	if !os.SameFile(srcInfo, akInfo) {
+		t.Errorf("os.SameFile(%q, %q) = false, want hardlink untouched", secretPath, akPath)
+	}
+	gotSecret, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) = %v", secretPath, err)
+	}
+	if string(gotSecret) != wantContent {
+		t.Errorf("linked file = %q, want %q", string(gotSecret), wantContent)
+	}
+}
+
+func TestReadAuthorizedKeysAtRejectsDisallowedOwner(t *testing.T) {
+	sshDir := t.TempDir()
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.WriteFile(akPath, []byte("ssh-ed25519 AAAA key1\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+	}
+
+	sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+	}
+	defer unix.Close(sshFD)
+
+	otherUID := os.Getuid() + 1
+	if _, err := readAuthorizedKeysAt(sshFD, otherUID, true); err == nil {
+		t.Fatalf("readAuthorizedKeysAt(sshFD, %d, true) = nil, want error", otherUID)
+	}
+}
+
+func TestReadAuthorizedKeysAtAllowsMatchingOwner(t *testing.T) {
+	sshDir := t.TempDir()
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	const wantContent = "ssh-ed25519 AAAA key1\n"
+	if err := os.WriteFile(akPath, []byte(wantContent), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+	}
+
+	sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+	}
+	defer unix.Close(sshFD)
+
+	selfUID := os.Getuid()
+	gotBytes, err := readAuthorizedKeysAt(sshFD, selfUID, true)
+	if err != nil {
+		t.Fatalf("readAuthorizedKeysAt(sshFD, %d, true) = %v, want nil", selfUID, err)
+	}
+	if string(gotBytes) != wantContent {
+		t.Errorf("readAuthorizedKeysAt(sshFD, %d, true) = %q, want %q", selfUID, string(gotBytes), wantContent)
+	}
+}
+
+func TestReadAuthorizedKeysAtRejectsOversizedFile(t *testing.T) {
+	sshDir := t.TempDir()
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.WriteFile(akPath, []byte("ssh-ed25519 AAAA key1\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+	}
+	if err := os.Truncate(akPath, maxAuthorizedKeysBytes+1); err != nil {
+		t.Fatalf("os.Truncate(%q) = %v", akPath, err)
+	}
+
+	sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+	}
+	defer unix.Close(sshFD)
+
+	if _, err := readAuthorizedKeysAt(sshFD, os.Getuid(), true); err == nil {
+		t.Fatalf("readAuthorizedKeysAt() = nil, want error for file exceeding maxAuthorizedKeysBytes")
+	}
+}
+
+func TestReadAuthorizedKeysAtRejectsNegativeUID(t *testing.T) {
+	sshDir := t.TempDir()
+	akPath := filepath.Join(sshDir, "authorized_keys")
+	if err := os.WriteFile(akPath, []byte("ssh-ed25519 AAAA key1\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+	}
+
+	sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+	}
+	defer unix.Close(sshFD)
+
+	if _, err := readAuthorizedKeysAt(sshFD, -1, true); err == nil {
+		t.Fatalf("readAuthorizedKeysAt(sshFD, -1, true) = nil, want error")
+	}
+}
+
+func TestReadAuthorizedKeysAtRejectsWritableMode(t *testing.T) {
+	tests := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{name: "group_writable_0660", mode: 0660},
+		{name: "world_writable_0666", mode: 0666},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sshDir := t.TempDir()
+			akPath := filepath.Join(sshDir, "authorized_keys")
+			if err := os.WriteFile(akPath, []byte("ssh-ed25519 AAAA key1\n"), 0600); err != nil {
+				t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
+			}
+			if err := os.Chmod(akPath, tc.mode); err != nil {
+				t.Fatalf("os.Chmod(%q, %#o) = %v", akPath, tc.mode, err)
+			}
+
+			sshFD, err := unix.Open(sshDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("unix.Open(%q) = %v", sshDir, err)
+			}
+			defer unix.Close(sshFD)
+
+			if _, err := readAuthorizedKeysAt(sshFD, os.Getuid(), true); err == nil {
+				t.Fatalf("readAuthorizedKeysAt(sshFD, %d, true) = nil, want error for mode %#o", os.Getuid(), tc.mode)
+			}
+		})
+	}
+}

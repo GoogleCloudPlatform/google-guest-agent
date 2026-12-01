@@ -29,6 +29,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const maxAuthorizedKeysBytes = 10 << 20 // 10 MiB
+
+// isAllowedAuthorizedKeysOwner reports whether an existing authorized_keys file
+// with fileUID and fileMode may be read when reconciling keys for wantUID. It
+// rejects negative wantUID and group- or world-writable files (matching OpenSSH
+// StrictModes), and accepts files owned by wantUID as well as world-readable
+// root-owned files (blocking non-public root files).
+func isAllowedAuthorizedKeysOwner(fileUID, fileMode uint32, wantUID int) bool {
+	if wantUID < 0 || fileMode&0o022 != 0 {
+		return false
+	}
+	if int64(fileUID) == int64(wantUID) {
+		return true
+	}
+	return fileUID == 0 && fileMode&0o004 != 0
+}
+
 func ignoringEINTR(fn func() error) error {
 	for {
 		err := fn()
@@ -235,6 +252,60 @@ func openOrCreateSSHDir(homeFD, uid, gid int, createIfMissing, enforceRoot bool)
 	return fd, nil
 }
 
+// readAuthorizedKeysAt reads "authorized_keys" relative to sshFD without
+// following symlinks or blocking on FIFOs, returning (nil, nil) if it does not
+// exist. Ownership and permission checks are enforced when enforceOwner is true.
+func readAuthorizedKeysAt(sshFD, uid int, enforceOwner bool) ([]byte, error) {
+	fd, err := openAtNoFollow(sshFD, "authorized_keys", unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("opening authorized_keys: %w", err)
+	}
+	var f *os.File
+	defer func() {
+		if f != nil {
+			if err := f.Close(); err != nil {
+				galog.Warnf("Failed to close authorized_keys: %v", err)
+			}
+			return
+		}
+		closeFD(fd, "authorized_keys")
+	}()
+
+	var st unix.Stat_t
+	if err := ignoringEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {
+		return nil, err
+	}
+	if uint32(st.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
+		return nil, fmt.Errorf("authorized_keys is not a regular file (mode %#o)", uint32(st.Mode))
+	}
+	if uint64(st.Nlink) != 1 {
+		return nil, fmt.Errorf("authorized_keys has %d hard links, want 1", uint64(st.Nlink))
+	}
+	if enforceOwner && !isAllowedAuthorizedKeysOwner(st.Uid, uint32(st.Mode), uid) {
+		return nil, fmt.Errorf("authorized_keys has disallowed owner uid %d or mode %#o for user uid %d", st.Uid, uint32(st.Mode)&0o777, uid)
+	}
+	if st.Size > maxAuthorizedKeysBytes {
+		return nil, fmt.Errorf("authorized_keys exceeds max size (%d > %d)", st.Size, maxAuthorizedKeysBytes)
+	}
+
+	if err := ignoringEINTR(func() error { return unix.SetNonblock(fd, false) }); err != nil {
+		galog.Warnf("Failed to clear O_NONBLOCK on authorized_keys: %v", err)
+	}
+	f = os.NewFile(uintptr(fd), "authorized_keys")
+
+	data, err := io.ReadAll(io.LimitReader(f, maxAuthorizedKeysBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxAuthorizedKeysBytes {
+		return nil, fmt.Errorf("authorized_keys exceeds max size (%d bytes)", maxAuthorizedKeysBytes)
+	}
+	return data, nil
+}
+
 // writeAuthorizedKeysAt writes content to a unique O_EXCL temporary file inside
 // sshFD, sets ownership and 0600 permissions on the open handle, syncs, and
 // atomically renames it over "authorized_keys".
@@ -323,8 +394,8 @@ func writeSSHKeysPinnedWithEnforce(homeDir string, uid, gid int, keys []string, 
 		return nil
 	}
 
-	authorizedKeysContents, err := os.ReadFile(filepath.Join(homeDir, ".ssh", "authorized_keys"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	authorizedKeysContents, err := readAuthorizedKeysAt(sshFD, uid, enforceRoot)
+	if err != nil {
 		return err
 	}
 

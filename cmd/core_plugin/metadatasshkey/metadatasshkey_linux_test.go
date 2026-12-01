@@ -25,6 +25,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -348,8 +349,8 @@ func TestUpdateSSHKeys(t *testing.T) {
 			name: "add_keys",
 			user: &accounts.User{
 				HomeDir: filepath.Join(t.TempDir(), "write_keys"),
-				UID:     "-1",
-				GID:     "-1",
+				UID:     strconv.Itoa(os.Getuid()),
+				GID:     strconv.Itoa(os.Getgid()),
 			},
 			authorizedKeysContents:     "key3\n# Added by Google\nkey4\n",
 			keys:                       []string{"key1", "key2"},
@@ -921,7 +922,12 @@ func TestUpdateSSHKeysRestoreconErrorPreservesUpdatedFile(t *testing.T) {
 			if err := os.WriteFile(akPath, []byte(initial), 0600); err != nil {
 				t.Fatalf("os.WriteFile(%q) = %v", akPath, err)
 			}
-			u := &accounts.User{Username: "alice", HomeDir: homeDir, UID: "-1", GID: "-1"}
+			u := &accounts.User{
+				Username: "alice",
+				HomeDir:  homeDir,
+				UID:      strconv.Itoa(os.Getuid()),
+				GID:      strconv.Itoa(os.Getgid()),
+			}
 
 			err := updateSSHKeys(t.Context(), u, []string{"ssh-ed25519 CCCC new-key"})
 			if !errors.Is(err, errRestorecon) {
