@@ -88,6 +88,8 @@ type testPluginServer struct {
 	ctrs         map[string]int
 	seenStartReq map[string]*pb.StartRequest
 	statusFail   bool
+	// statusFailOnce makes only the first GetStatus call fail.
+	statusFailOnce bool
 	pb.UnimplementedGuestAgentPluginServer
 }
 
@@ -145,6 +147,10 @@ func (ts *testPluginServer) GetStatus(ctx context.Context, req *pb.GetStatusRequ
 	ts.statusCalled = true
 	if ts.statusFail {
 		return nil, status.Error(1, "test error")
+	}
+	if ts.statusFailOnce {
+		ts.statusFailOnce = false
+		return nil, status.Error(codes.DeadlineExceeded, "test timeout")
 	}
 
 	switch req.GetData() {
