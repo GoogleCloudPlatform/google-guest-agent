@@ -1,0 +1,344 @@
+//  Copyright 2026 Google LLC
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+
+//go:build linux
+
+package metadatasshkey
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/GoogleCloudPlatform/galog"
+	"golang.org/x/sys/unix"
+)
+
+func ignoringEINTR(fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func closeFD(fd int, desc string) {
+	if err := unix.Close(fd); err != nil {
+		galog.Warnf("Failed to close %s: %v", desc, err)
+	}
+}
+
+func openAt(dirFD int, name string, flags int, mode uint32) (int, error) {
+	openFlags := flags | unix.O_CLOEXEC
+	for {
+		fd, err := unix.Openat(dirFD, name, openFlags, mode)
+		if !errors.Is(err, unix.EINTR) {
+			return fd, err
+		}
+	}
+}
+
+func openAtNoFollow(dirFD int, name string, flags int, mode uint32) (int, error) {
+	return openAt(dirFD, name, flags|unix.O_NOFOLLOW, mode)
+}
+
+func isSymlinkAt(dirFD int, name string) bool {
+	var st unix.Stat_t
+	err := ignoringEINTR(func() error {
+		return unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	})
+	return err == nil && uint32(st.Mode)&uint32(unix.S_IFMT) == uint32(unix.S_IFLNK)
+}
+
+// openDirOrSymlink opens name relative to dirFD as a directory without
+// following symlinks first. If name is a symlink, it reopens following the
+// symlink (still with O_DIRECTORY so non-directories and FIFOs fail
+// immediately) and reports followedSymlink=true so callers can require target
+// UID ownership without allowing root-owned targets.
+func openDirOrSymlink(dirFD int, name string) (fd int, followedSymlink bool, err error) {
+	fd, err = openAtNoFollow(dirFD, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil && (errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)) && isSymlinkAt(dirFD, name) {
+		fd, err = openAt(dirFD, name, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		return fd, true, err
+	}
+	return fd, false, err
+}
+
+func isEmptyDirFD(fd int) (bool, error) {
+	dirFD, err := openAt(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return false, err
+	}
+	f := os.NewFile(uintptr(dirFD), ".ssh")
+	defer func() {
+		if err := f.Close(); err != nil {
+			galog.Warnf("Failed to close .ssh directory handle: %v", err)
+		}
+	}()
+	names, err := f.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(names) == 0, nil
+}
+
+// checkTrustedDirStat validates HomeDir or .ssh opened with O_DIRECTORY. When
+// enforceRoot is true, the directory must not be world-writable, must not be
+// root-owned and group-writable by a non-root group, and must be owned by
+// wantUID (or root when allowRootOwner is true).
+func checkTrustedDirStat(st *unix.Stat_t, wantUID int, enforceRoot, allowRootOwner bool) error {
+	if !enforceRoot {
+		return nil
+	}
+	if uint32(st.Mode)&0o002 != 0 {
+		return fmt.Errorf("directory is world-writable (mode %#o)", uint32(st.Mode)&0o777)
+	}
+	if st.Uid == 0 && st.Gid != 0 && uint32(st.Mode)&0o020 != 0 {
+		return fmt.Errorf("root-owned directory with non-root gid %d is group-writable (mode %#o)", st.Gid, uint32(st.Mode)&0o777)
+	}
+	if allowRootOwner && st.Uid == 0 {
+		return nil
+	}
+	if wantUID < 0 || int64(st.Uid) != int64(wantUID) {
+		if allowRootOwner {
+			return fmt.Errorf("directory has unexpected owner uid %d, want %d or 0", st.Uid, wantUID)
+		}
+		return fmt.Errorf("symlinked directory has unexpected owner uid %d, want %d", st.Uid, wantUID)
+	}
+	return nil
+}
+
+// openHomeDir opens homeDir (configured in root-managed /etc/passwd) and
+// verifies ownership and permissions via checkTrustedDirStat. A symlinked
+// homeDir is only accepted when the resolved directory is owned by uid itself.
+// The caller must close the returned fd.
+func openHomeDir(homeDir string, uid int, enforceRoot bool) (int, error) {
+	if !filepath.IsAbs(homeDir) {
+		return -1, fmt.Errorf("homedir %q must be an absolute path", homeDir)
+	}
+	cleanHome := filepath.Clean(homeDir)
+	if cleanHome == "/" {
+		return -1, fmt.Errorf("refusing %q as user homedir", homeDir)
+	}
+	homeFD, followedSymlink, err := openDirOrSymlink(unix.AT_FDCWD, cleanHome)
+	if err != nil {
+		return -1, fmt.Errorf("opening homedir %q: %w", homeDir, err)
+	}
+	var keepFD bool
+	defer func() {
+		if !keepFD {
+			closeFD(homeFD, fmt.Sprintf("homedir %q", homeDir))
+		}
+	}()
+
+	var st unix.Stat_t
+	if err := ignoringEINTR(func() error { return unix.Fstat(homeFD, &st) }); err != nil {
+		return -1, err
+	}
+	if err := checkTrustedDirStat(&st, uid, enforceRoot, !followedSymlink); err != nil {
+		return -1, fmt.Errorf("homedir %q: %w", homeDir, err)
+	}
+	keepFD = true
+	return homeFD, nil
+}
+
+// openOrCreateSSHDir opens ".ssh" inside homeFD, creating it with mode 0700
+// and uid:gid ownership when createIfMissing is true. A symlinked ".ssh" is
+// only accepted when the resolved directory is owned by uid itself. The caller
+// must close the returned fd.
+func openOrCreateSSHDir(homeFD, uid, gid int, createIfMissing, enforceRoot bool) (int, error) {
+	fd, followedSymlink, err := openDirOrSymlink(homeFD, ".ssh")
+	var keepFD, removeCreated bool
+	defer func() {
+		if !keepFD && fd >= 0 {
+			closeFD(fd, ".ssh directory")
+		}
+		if removeCreated {
+			if err := ignoringEINTR(func() error { return unix.Unlinkat(homeFD, ".ssh", unix.AT_REMOVEDIR) }); err != nil {
+				galog.Warnf("Failed to remove temporary .ssh directory: %v", err)
+			}
+		}
+	}()
+	if err != nil {
+		if followedSymlink || !errors.Is(err, unix.ENOENT) || !createIfMissing {
+			return -1, fmt.Errorf("opening .ssh directory: %w", err)
+		}
+		if mkErr := ignoringEINTR(func() error { return unix.Mkdirat(homeFD, ".ssh", 0700) }); mkErr != nil {
+			if !errors.Is(mkErr, unix.EEXIST) {
+				return -1, fmt.Errorf("creating .ssh directory: %w", mkErr)
+			}
+			fd, followedSymlink, err = openDirOrSymlink(homeFD, ".ssh")
+			if err != nil {
+				return -1, fmt.Errorf("opening .ssh directory: %w", err)
+			}
+		} else {
+			removeCreated = true
+			fd, err = openAtNoFollow(homeFD, ".ssh", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+			if err != nil {
+				return -1, fmt.Errorf("opening newly created .ssh directory: %w", err)
+			}
+			var createdSt unix.Stat_t
+			if err := ignoringEINTR(func() error { return unix.Fstat(fd, &createdSt) }); err != nil {
+				return -1, err
+			}
+			if createdSt.Uid != uint32(os.Geteuid()) {
+				removeCreated = false
+				return -1, fmt.Errorf(".ssh directory owner changed after creation (uid %d)", createdSt.Uid)
+			}
+			empty, err := isEmptyDirFD(fd)
+			if err != nil {
+				return -1, fmt.Errorf("verifying newly created .ssh directory is empty: %w", err)
+			}
+			if !empty {
+				removeCreated = false
+				return -1, fmt.Errorf("newly created .ssh directory is unexpectedly non-empty")
+			}
+			if uid >= 0 || gid >= 0 {
+				if err := ignoringEINTR(func() error { return unix.Fchown(fd, uid, gid) }); err != nil {
+					return -1, fmt.Errorf("setting ownership of .ssh directory: %w", err)
+				}
+			}
+			removeCreated = false
+			if err := ignoringEINTR(func() error { return unix.Fchmod(fd, 0700) }); err != nil {
+				return -1, fmt.Errorf("setting permissions on .ssh directory: %w", err)
+			}
+		}
+	}
+
+	var st unix.Stat_t
+	if err := ignoringEINTR(func() error { return unix.Fstat(fd, &st) }); err != nil {
+		return -1, err
+	}
+	if err := checkTrustedDirStat(&st, uid, enforceRoot, !followedSymlink); err != nil {
+		return -1, fmt.Errorf(".ssh directory: %w", err)
+	}
+	keepFD = true
+	return fd, nil
+}
+
+// writeAuthorizedKeysAt writes content to a unique O_EXCL temporary file inside
+// sshFD, sets ownership and 0600 permissions on the open handle, syncs, and
+// atomically renames it over "authorized_keys".
+func writeAuthorizedKeysAt(sshFD int, content []byte, uid, gid int) error {
+	tmpName := ".authorized_keys.google." + rand.Text()
+
+	tmpFD, err := openAtNoFollow(sshFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("creating temporary authorized_keys: %w", err)
+	}
+	tmpFile := os.NewFile(uintptr(tmpFD), tmpName)
+	var closed, renamed bool
+	defer func() {
+		if !closed {
+			if err := tmpFile.Close(); err != nil {
+				galog.Warnf("Failed to close temporary file %q: %v", tmpName, err)
+			}
+		}
+		if !renamed {
+			if err := ignoringEINTR(func() error { return unix.Unlinkat(sshFD, tmpName, 0) }); err != nil {
+				galog.Warnf("Failed to remove temporary file %q: %v", tmpName, err)
+			}
+		}
+	}()
+
+	if _, err := tmpFile.Write(content); err != nil {
+		return fmt.Errorf("writing temporary authorized_keys: %w", err)
+	}
+	if uid >= 0 || gid >= 0 {
+		if err := tmpFile.Chown(uid, gid); err != nil {
+			return fmt.Errorf("setting ownership of new keys file: %w", err)
+		}
+	}
+	if err := tmpFile.Chmod(0600); err != nil {
+		return fmt.Errorf("setting permissions on new keys file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("syncing new keys file: %w", err)
+	}
+	closed = true
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("closing new keys file: %w", err)
+	}
+	if err := ignoringEINTR(func() error { return unix.Renameat(sshFD, tmpName, sshFD, "authorized_keys") }); err != nil {
+		return fmt.Errorf("renaming temporary authorized_keys: %w", err)
+	}
+	renamed = true
+	return nil
+}
+
+// writeSSHKeysPinned updates or removes homeDir/.ssh/authorized_keys relative
+// to pinned directory descriptors. Ownership and permission checks are enforced
+// when running as root (euid == 0).
+func writeSSHKeysPinned(homeDir string, uid, gid int, keys []string) error {
+	return writeSSHKeysPinnedWithEnforce(homeDir, uid, gid, keys, os.Geteuid() == 0)
+}
+
+func writeSSHKeysPinnedWithEnforce(homeDir string, uid, gid int, keys []string, enforceRoot bool) error {
+	homeFD, err := openHomeDir(homeDir, uid, enforceRoot)
+	if err != nil {
+		return err
+	}
+	defer closeFD(homeFD, fmt.Sprintf("homedir %q", homeDir))
+
+	sshFD, err := openOrCreateSSHDir(homeFD, uid, gid, len(keys) > 0, enforceRoot)
+	if err != nil {
+		if len(keys) == 0 {
+			if isSymlinkAt(homeFD, ".ssh") {
+				if unlinkErr := ignoringEINTR(func() error { return unix.Unlinkat(homeFD, ".ssh", 0) }); unlinkErr != nil && !errors.Is(unlinkErr, unix.ENOENT) {
+					return fmt.Errorf("removing symlinked .ssh directory: %w", unlinkErr)
+				}
+				return nil
+			}
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
+		}
+		return err
+	}
+	defer closeFD(sshFD, ".ssh directory")
+
+	if len(keys) == 0 {
+		if err := ignoringEINTR(func() error { return unix.Unlinkat(sshFD, "authorized_keys", 0) }); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("removing authorized_keys: %w", err)
+		}
+		return nil
+	}
+
+	authorizedKeysContents, err := os.ReadFile(filepath.Join(homeDir, ".ssh", "authorized_keys"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	userKeys := parseUserKeys(authorizedKeysContents, googleComment)
+	var buf bytes.Buffer
+	for _, key := range userKeys {
+		fmt.Fprintf(&buf, "%s\n", key)
+	}
+	for _, k := range keys {
+		fmt.Fprintf(&buf, "%s\n%s\n", googleComment, k)
+	}
+
+	if err := writeAuthorizedKeysAt(sshFD, buf.Bytes(), uid, gid); err != nil {
+		return fmt.Errorf("writing authorized_keys file: %w", err)
+	}
+	return nil
+}

@@ -29,7 +29,6 @@ import (
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/cfg"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/metadata"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/run"
-	"github.com/GoogleCloudPlatform/google-guest-agent/internal/utils/file"
 )
 
 var (
@@ -113,7 +112,7 @@ func parseUserKeys(contents []byte, gComment string) []string {
 	return userKeys
 }
 
-// write SSH keys to the user's $HOME/.ssh/authorized_keys file
+// updateSSHKeys writes SSH keys to the user's $HOME/.ssh/authorized_keys file.
 func updateSSHKeys(ctx context.Context, user *accounts.User, keys []string) error {
 	if user.HomeDir == "" {
 		return fmt.Errorf("user %s has no homedir set", user.Username)
@@ -123,48 +122,11 @@ func updateSSHKeys(ctx context.Context, user *accounts.User, keys []string) erro
 	}
 
 	galog.V(2).Debugf("Updating keys for user %s to %v", user.Username, keys)
-
-	sshPath := filepath.Join(user.HomeDir, ".ssh")
-	if !file.Exists(sshPath, file.TypeDir) {
-		if err := os.Mkdir(sshPath, 0700); err != nil {
-			return err
-		}
-		if err := os.Chown(sshPath, user.UnixUID(), user.UnixGID()); err != nil {
-			return err
-		}
-	}
-	authorizedKeysPath := filepath.Join(sshPath, "authorized_keys")
-	// Remove empty file.
-	if len(keys) == 0 {
-		os.Remove(authorizedKeysPath)
-		return nil
-	}
-
-	authorizedKeysContents, err := os.ReadFile(authorizedKeysPath)
-	if err != nil && !os.IsNotExist(err) {
+	if err := writeSSHKeysPinned(user.HomeDir, user.UnixUID(), user.UnixGID(), keys); err != nil {
 		return err
 	}
-
-	userKeys := parseUserKeys(authorizedKeysContents, googleComment)
-	authorizedKeysOutput := strings.Join(userKeys, "\n")
-	if len(userKeys) > 0 {
-		authorizedKeysOutput += "\n"
-	}
-	for _, k := range keys {
-		authorizedKeysOutput += fmt.Sprintf("%s\n%s\n", googleComment, k)
-	}
-
-	writeOpts := file.Options{
-		Perm: 0600,
-		Owner: &file.GUID{
-			UID: user.UnixUID(),
-			GID: user.UnixGID(),
-		},
-	}
-
-	galog.V(2).Debugf("Writing authorized_keys file for user %s", user.Username)
-	if err := file.SaferWriteFile(ctx, []byte(authorizedKeysOutput), authorizedKeysPath, writeOpts); err != nil {
-		return fmt.Errorf("failed to write authorized_keys file: %w", err)
+	if len(keys) == 0 {
+		return nil
 	}
 
 	// Always ensure we have the user added to google-sudoers group, that ensures
@@ -178,10 +140,15 @@ func updateSSHKeys(ctx context.Context, user *accounts.User, keys []string) erro
 		return fmt.Errorf("failed to add user %s to %s: %w", user.Username, googleSudoersGroup, err)
 	}
 
+	// restorecon requires path strings to consult SELinux file_contexts. It
+	// canonicalizes parent directories via realpath before matching policy and
+	// does not dereference the final symlink component, so avoid -R on the
+	// user-owned .ssh directory.
+	sshPath := filepath.Join(user.HomeDir, ".ssh")
 	if err := selinuxRestoreCon(ctx, sshPath); err != nil {
 		return err
 	}
-	return selinuxRestoreCon(ctx, authorizedKeysPath)
+	return selinuxRestoreCon(ctx, filepath.Join(sshPath, "authorized_keys"))
 }
 
 // selinuxRestoreCon restores selinux context using the restorecon binary.
