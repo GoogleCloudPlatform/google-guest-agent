@@ -46,8 +46,6 @@ import (
 type contextKey string
 
 const (
-	// storageURL stores storage API host name.
-	storageURL = "storage.googleapis.com"
 	// bucketRegex is a required regex for bucket name.
 	bucketRegex = "([a-z0-9][-_.a-z0-9]*)"
 	// objectRegex is a required regex for object name.
@@ -58,7 +56,7 @@ const (
 	// shutdown.
 	galogShutdownTimeout = time.Second
 	// defaultUniverseDomain is the default universe domain.
-	defaultUniverseDomain = "googleapis.com"
+	defaultUniverseDomain = metadata.DefaultUniverseDomain
 )
 
 var (
@@ -75,7 +73,22 @@ var (
 
 	// defaultRetryPolicy is default policy to retry up to 3 times, only wait 1 second between retries.
 	defaultRetryPolicy = retry.Policy{MaxAttempts: 3, BackoffFactor: 1, Jitter: time.Second}
+
+	// dnsRetryPolicy is the retry policy used to wait for DNS availability.
+	dnsRetryPolicy = retry.Policy{MaxAttempts: 20, BackoffFactor: 1, Jitter: time.Second * 5}
+
+	// lookupHost resolves a hostname via DNS; overridden in tests.
+	lookupHost = net.DefaultResolver.LookupHost
+
+	// defaultHTTPClient is the HTTP client used for URL downloads; overridden in tests.
+	defaultHTTPClient = http.DefaultClient
 )
+
+// storageHost returns the storage API host name for universeDomain.
+// universeDomain must not be empty.
+func storageHost(universeDomain string) string {
+	return "storage." + universeDomain
+}
 
 // supportedStorageURLRegexx returns a list of regexes that match supported
 // storage URLs for a given universe domain.
@@ -140,11 +153,18 @@ func downloadGSURL(ctx context.Context, universeDomain string, bucket, object st
 func downloadURL(ctx context.Context, url string, file *os.File) error {
 	galog.Debugf("Downloading script from URL: %s", url)
 	res, err := retry.RunWithResponse(ctx, defaultRetryPolicy, func() (*http.Response, error) {
-		res, err := http.Get(url)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return res, err
+			return nil, err
+		}
+		res, err := defaultHTTPClient.Do(req)
+		if err != nil {
+			return nil, err
 		}
 		if res.StatusCode != http.StatusOK {
+			if err := res.Body.Close(); err != nil {
+				galog.Debugf("Failed to close response body: %v", err)
+			}
 			return nil, fmt.Errorf("GET %q, bad status: %s", url, res.Status)
 		}
 		return res, nil
@@ -158,7 +178,8 @@ func downloadURL(ctx context.Context, url string, file *os.File) error {
 	return err
 }
 
-// downloadScript downloads the script to execute.
+// downloadScript downloads the script to execute. universeDomain must not be
+// empty.
 func downloadScript(ctx context.Context, universeDomain, path string, file *os.File) error {
 	bucket, object := parseGCS(universeDomain, path)
 	var gcsErr error
@@ -172,8 +193,15 @@ func downloadScript(ctx context.Context, universeDomain, path string, file *os.F
 		gcsErr = fmt.Errorf("downloading object [%s], from GCS bucket [%s]: %w", object, bucket, gcsErr)
 		galog.Warnf("Failed to download from GCS: %v", gcsErr)
 
+		if err := file.Truncate(0); err != nil {
+			return errors.Join(fmt.Errorf("truncating %s before fallback: %w", file.Name(), err), gcsErr)
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return errors.Join(fmt.Errorf("rewinding %s before fallback: %w", file.Name(), err), gcsErr)
+		}
+
 		galog.Infof("Trying unauthenticated download")
-		path = fmt.Sprintf("https://%s/%s/%s", storageURL, bucket, object)
+		path = fmt.Sprintf("https://%s/%s/%s", storageHost(universeDomain), bucket, object)
 	}
 
 	// Fall back to an HTTP GET of the URL.
@@ -224,21 +252,17 @@ func normalizeFilePathForWindows(filePath string, metadataKey string, gcsScriptU
 	return filePath
 }
 
-// waitForDNS waits for DNS to become available by testing lookup on [storageURL].
-// Startup scripts may run before DNS is running on some systems, particularly
-// once a system is promoted to a domain controller. Try to lookup
-// storage.googleapis.com host for up to 100s.
-func waitForDNS(ctx context.Context) error {
-	if ctx.Value(overrideStorageClient) != nil {
-		// Running in test environment skip lookup.
-		return nil
-	}
-	policy := retry.Policy{MaxAttempts: 20, BackoffFactor: 1, Jitter: time.Second * 5}
-	err := retry.Run(ctx, policy, func() error {
-		_, err := net.LookupHost(storageURL)
+// waitForDNS waits for DNS to become available by testing lookup on the storage
+// API host for universeDomain. Startup scripts may run before DNS is running on
+// some systems, particularly once a system is promoted to a domain controller.
+// Try to lookup the storage host for up to 100s. universeDomain must not be
+// empty.
+func waitForDNS(ctx context.Context, universeDomain string) error {
+	host := storageHost(universeDomain)
+	return retry.Run(ctx, dnsRetryPolicy, func() error {
+		_, err := lookupHost(ctx, host)
 		return err
 	})
-	return err
 }
 
 // writeScriptToFile waits for DNS to become available if downloading from GCS,
@@ -247,7 +271,7 @@ func writeScriptToFile(ctx context.Context, universeDomain string, value string,
 	galog.Debugf("Writing script (%s) to file: %s", value, filePath)
 
 	if gcsScriptURL != nil {
-		if err := waitForDNS(ctx); err != nil {
+		if err := waitForDNS(ctx, universeDomain); err != nil {
 			return fmt.Errorf("error waiting for DNS: %v", err)
 		}
 		file, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
@@ -435,6 +459,36 @@ func readExistingKeys(ctx context.Context, mdsClient metadata.MDSClientInterface
 	return nil, nil
 }
 
+// fetchUniverseDomain reads the VM's universe domain from MDS. It falls back to
+// [defaultUniverseDomain] only when MDS returns [metadata.ErrNotFound] (404);
+// other errors are returned so callers fail closed instead of targeting GDU.
+func fetchUniverseDomain(ctx context.Context, mdsClient metadata.MDSClientInterface) (string, error) {
+	universeDomain, err := mdsClient.GetKey(ctx, "universe/universe-domain", nil)
+	if err != nil {
+		// TODO(b/452437458): Return an error on 404 once the MDS key is rolled out
+		// everywhere.
+		if errors.Is(err, metadata.ErrNotFound) {
+			galog.Debugf("Universe domain key not found in metadata, using default universe domain")
+			return defaultUniverseDomain, nil
+		}
+		return "", err
+	}
+	universeDomain = strings.TrimSpace(universeDomain)
+	if universeDomain == "" {
+		return "", errors.New("metadata server returned empty universe domain")
+	}
+	return universeDomain, nil
+}
+
+func hasURLScript(scripts map[string]string) bool {
+	for k := range scripts {
+		if strings.HasSuffix(k, "-url") {
+			return true
+		}
+	}
+	return false
+}
+
 // handleEvent is the entrypoint for metadata script runner. This is expected to
 // be invoked on receiving VM startup/shutdown/specialze(windows sysprep) event.
 func handleEvent(ctx context.Context, mdsClient metadata.MDSClientInterface, event string) error {
@@ -457,17 +511,19 @@ func handleEvent(ctx context.Context, mdsClient metadata.MDSClientInterface, eve
 		return nil
 	}
 
-	universeDomain, err := mdsClient.GetKey(ctx, "universe/universe-domain", nil)
-	// TODO(b/452437458): Remove handle error as error as soon as the MDS key is
-	// rolled out.
-	if err != nil {
-		galog.Debugf("Failed to get universe domain: %v, using default universe domain", err)
-		universeDomain = defaultUniverseDomain
+	var universeDomain string
+	var universeErr error
+	if hasURLScript(scripts) {
+		universeDomain, universeErr = fetchUniverseDomain(ctx, mdsClient)
 	}
 
 	for _, key := range wantedKeys {
 		value, ok := scripts[key]
 		if !ok {
+			continue
+		}
+		if strings.HasSuffix(key, "-url") && universeErr != nil {
+			galog.Warnf("Skipping script %q: universe domain unavailable: %v", key, universeErr)
 			continue
 		}
 		galog.Infof("Found %s in metadata", key)

@@ -17,6 +17,7 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -124,6 +125,9 @@ func (c *Client) updateEtag(resp *http.Response) bool {
 	return c.etag != oldEtag
 }
 
+// ErrNotFound indicates that the requested metadata key was not found (HTTP 404).
+var ErrNotFound = errors.New("metadata key not found")
+
 // MDSReqError represents custom error produced by HTTP requests made on MDS. It captures
 // error and status code for inspecting.
 type MDSReqError struct {
@@ -134,6 +138,12 @@ type MDSReqError struct {
 // Error implements method defined on error interface to transform custom type into error.
 func (m *MDSReqError) Error() string {
 	return fmt.Sprintf("request failed with status code: [%d], error: [%v]", m.status, m.err)
+}
+
+// Is reports whether m matches target, matching ErrNotFound for HTTP 404
+// responses.
+func (m *MDSReqError) Is(target error) bool {
+	return target == ErrNotFound && m.status == http.StatusNotFound
 }
 
 // shouldRetry method checks if MDSReqError is temporary and retriable or not.

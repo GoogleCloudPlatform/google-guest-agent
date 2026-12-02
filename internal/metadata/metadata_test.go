@@ -17,6 +17,7 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -358,6 +359,41 @@ func TestShouldRetry(t *testing.T) {
 		t.Run(test.desc, func(t *testing.T) {
 			if got := shouldRetry(test.err); got != test.want {
 				t.Errorf("shouldRetry(%+v) = %t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}
+
+func TestMDSReqErrorIsNotFound(t *testing.T) {
+	origAttempts := backoffAttempts
+	origDuration := backoffDuration
+	t.Cleanup(func() {
+		backoffAttempts = origAttempts
+		backoffDuration = origDuration
+	})
+	backoffAttempts = 2
+	backoffDuration = time.Millisecond
+
+	tests := []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{name: "not_found_404", status: http.StatusNotFound, want: true},
+		{name: "service_unavailable_503", status: http.StatusServiceUnavailable, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+			}))
+			defer ts.Close()
+
+			client := &Client{metadataURL: ts.URL, httpClient: ts.Client()}
+			_, err := client.GetKey(t.Context(), "universe/universe-domain", nil)
+			if got := errors.Is(err, ErrNotFound); got != tt.want {
+				t.Errorf("errors.Is(GetKey(%d), ErrNotFound) = %t (err = %v), want %t", tt.status, got, err, tt.want)
 			}
 		})
 	}
