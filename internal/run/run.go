@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/galog"
@@ -34,6 +35,11 @@ var (
 	// Client is the Runner running commands.
 	Client RunnerInterface
 )
+
+// streamWaitDelay is the longest a streamed command's output is read after the
+// command exits. It bounds both draining output the command wrote right before
+// exiting and waiting on a background process that keeps the output pipes open.
+const streamWaitDelay = 10 * time.Second
 
 // RunnerInterface defines the runner running commands.
 type RunnerInterface interface {
@@ -49,8 +55,16 @@ type StreamOutput struct {
 	StdOut <-chan string
 	// StdErr is the channel for stderr of a command.
 	StdErr <-chan string
-	// Result is the final output of a command. It is same as what cmd.Wait()
-	// finally returns.
+	// Result is the error returned by cmd.Wait(). It is sent after StdOut and
+	// StdErr are closed. Output not read within streamWaitDelay after the
+	// command exits is dropped. If that happens and the command succeeded,
+	// Result is nil and a warning is logged. If the command failed, Result is
+	// its *exec.ExitError and no warning is logged.
+	//
+	// Callers must read StdOut and StdErr concurrently until both are closed.
+	// If either is left unread, the next line sent on it blocks and Result is
+	// never sent, even after streamWaitDelay. With enough unread output, the
+	// command also blocks writing.
 	Result <-chan error
 }
 
@@ -160,7 +174,7 @@ func (rr Runner) WithContext(ctx context.Context, opts Options) (*Result, error)
 	}
 
 	if opts.OutputType == OutputStream {
-		return timeoutResult(streamOutput(ctx, opts))
+		return timeoutResult(streamOutput(ctx, opts, streamWaitDelay))
 	}
 
 	if opts.ExecMode == ExecModeAsync || opts.ExecMode == ExecModeDetach {
@@ -175,26 +189,24 @@ func (rr Runner) WithContext(ctx context.Context, opts Options) (*Result, error)
 }
 
 // streamOutput starts the command and streams the output and any errors on the
-// channel.
-func streamOutput(ctx context.Context, opts Options) (*Result, error) {
+// channel. It reads the output for at most waitDelay after the command exits.
+func streamOutput(ctx context.Context, opts Options, waitDelay time.Duration) (*Result, error) {
 	galog.Debugf("Running command: %+v", opts)
 	cmd := exec.CommandContext(ctx, opts.Name, opts.Args...)
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("unable to obtain pipe to stdout: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("unable to obtain pipe to stderr: %w", err)
-	}
+	// Wait closes pipes from StdoutPipe and StderrPipe as soon as the command
+	// exits, dropping output that was not read yet. With writers instead, Wait
+	// returns only after all output is copied to them, or after WaitDelay
+	// unless a write to them is blocked.
+	stdoutReader, stdoutWriter := io.Pipe()
+	stderrReader, stderrWriter := io.Pipe()
+	cmd.Stdout = stdoutWriter
+	cmd.Stderr = stderrWriter
+	cmd.WaitDelay = waitDelay
 
 	outChan := make(chan string)
 	errChan := make(chan string)
 	doneChan := make(chan error, 1)
-
-	go scanPipe(stdout, outChan)
-	go scanPipe(stderr, errChan)
 
 	if opts.InheritEnv {
 		cmd.Env = os.Environ()
@@ -204,9 +216,22 @@ func streamOutput(ctx context.Context, opts Options) (*Result, error) {
 		return nil, fmt.Errorf("unable to start command: %w", err)
 	}
 
+	var scanners sync.WaitGroup
+	scanners.Go(func() { scanPipe(stdoutReader, outChan) })
+	scanners.Go(func() { scanPipe(stderrReader, errChan) })
+
 	go func() {
 		defer close(doneChan)
-		doneChan <- cmd.Wait()
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) {
+			galog.Warnf("Stopped reading output of %q %v after it exited; output may still have been draining, or a background process it started may still hold its stdout or stderr", opts.Name, waitDelay)
+			err = nil
+		}
+		// Let the scanners read to EOF and send the remaining lines.
+		stdoutWriter.Close()
+		stderrWriter.Close()
+		scanners.Wait()
+		doneChan <- err
 	}()
 
 	output := &StreamOutput{StdOut: outChan, StdErr: errChan, Result: doneChan}
@@ -215,19 +240,42 @@ func streamOutput(ctx context.Context, opts Options) (*Result, error) {
 	return res, nil
 }
 
-// scanPipe scans the pipe and streams the output on the channel.
-func scanPipe(pipe io.ReadCloser, streamOut chan string) {
+// scanPipe reads lines from the pipe and sends them on the channel until the
+// pipe is closed. A line longer than bufio.MaxScanTokenSize is sent in chunks
+// of at most that size, so the pipe is always read to EOF.
+func scanPipe(pipe *io.PipeReader, streamOut chan<- string) {
 	defer func() {
-		// Error is not really actionable, just log it.
-		if err := pipe.Close(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(errors.Unwrap(err), os.ErrClosed) {
-			galog.Errorf("Failed to close pipe: %v", err)
-		}
+		// Closing unblocks the writer if reading stopped early. Close always
+		// returns nil for an *io.PipeReader.
+		pipe.Close()
 		close(streamOut)
 	}()
 
-	scanner := bufio.NewScanner(pipe)
-	for scanner.Scan() {
-		streamOut <- scanner.Text()
+	reader := bufio.NewReaderSize(pipe, bufio.MaxScanTokenSize)
+	// afterChunk is true if the last string sent was a chunk of a longer line.
+	afterChunk := false
+	for {
+		line, isPrefix, err := reader.ReadLine()
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				galog.Errorf("Failed to read command output: %v", err)
+			}
+			return
+		}
+		if !isPrefix {
+			// ReadLine drops "\n" and "\r\n" but keeps a '\r' at EOF, which
+			// bufio.ScanLines drops. Drop one trailing '\r' from every complete
+			// line, so a line ending in "\r\r\n" loses both.
+			line = bytes.TrimSuffix(line, []byte{'\r'})
+			// After a chunk, an empty line is only the line ending of the chunked
+			// line, not a line of output.
+			if afterChunk && len(line) == 0 {
+				afterChunk = false
+				continue
+			}
+		}
+		afterChunk = isPrefix
+		streamOut <- string(line)
 	}
 }
 

@@ -287,6 +287,44 @@ func TestRunScript(t *testing.T) {
 	}
 }
 
+// lateOutputRunner is a fake runner whose command result is ready before its
+// output has been read.
+type lateOutputRunner struct {
+	// outputRead is closed after both output lines are received.
+	outputRead chan struct{}
+}
+
+func (r *lateOutputRunner) WithContext(ctx context.Context, opts run.Options) (*run.Result, error) {
+	stdout := make(chan string)
+	stderr := make(chan string)
+	result := make(chan error, 1)
+	result <- nil
+	go func() {
+		stdout <- "stdout line"
+		stderr <- "stderr line"
+		close(r.outputRead)
+		close(stdout)
+		close(stderr)
+	}()
+	return &run.Result{OutputScanners: &run.StreamOutput{StdOut: stdout, StdErr: stderr, Result: result}}, nil
+}
+
+func TestRunScriptWaitsForOutput(t *testing.T) {
+	origClient := run.Client
+	t.Cleanup(func() { run.Client = origClient })
+	runner := &lateOutputRunner{outputRead: make(chan struct{})}
+	run.Client = runner
+
+	if err := runScript(t.Context(), "script", "startup-script"); err != nil {
+		t.Fatalf("runScript(ctx, %q, %q) failed: %v", "script", "startup-script", err)
+	}
+	select {
+	case <-runner.outputRead:
+	default:
+		t.Errorf("runScript(ctx, %q, %q) returned before reading the script output", "script", "startup-script")
+	}
+}
+
 func TestParseGCS(t *testing.T) {
 	tests := []struct {
 		desc           string

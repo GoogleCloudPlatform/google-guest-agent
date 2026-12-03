@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -361,19 +362,22 @@ func runScript(ctx context.Context, filePath, metadataKey string) error {
 
 	streams := res.OutputScanners
 	// Go routines will exit once all output is consumed. Run library guarantees
-	// that all channels are closed after use.
-	go func() {
+	// that all channels are closed after use. Wait for them so the last lines are
+	// logged before the logger is shut down.
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		for line := range streams.StdOut {
 			galog.Infof("Metadata key(%q), command(%q): %s", metadataKey, opts.Name, line)
 		}
-	}()
+	})
 
-	go func() {
+	wg.Go(func() {
 		for line := range streams.StdErr {
 			galog.Errorf("Metadata key(%q), command(%q): %s", metadataKey, opts.Name, line)
 		}
-	}()
+	})
 
+	wg.Wait()
 	return <-streams.Result
 }
 

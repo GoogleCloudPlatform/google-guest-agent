@@ -105,7 +105,7 @@ func (t *testRunner) WithContext(ctx context.Context, opts run.Options) (*run.Re
 	}, nil
 }
 
-func setupTestRunner(t *testing.T, runner *testRunner) {
+func setupTestRunner(t *testing.T, runner run.RunnerInterface) {
 	t.Helper()
 	oldClient := run.Client
 	run.Client = runner
@@ -196,5 +196,42 @@ func TestLaunchScriptRunner(t *testing.T) {
 	}
 	if testRunner.seenCommand != metadataScriptRunnerNew {
 		t.Errorf("launchScriptRunner(ctx, %+v, %q) executed command = %q, want %q", mdsClient, event, testRunner.seenCommand, metadataScriptRunnerNew)
+	}
+}
+
+// lateOutputRunner is a fake runner whose command result is ready before its
+// output has been read.
+type lateOutputRunner struct {
+	// outputRead is closed after both output lines are received.
+	outputRead chan struct{}
+}
+
+func (r *lateOutputRunner) WithContext(ctx context.Context, opts run.Options) (*run.Result, error) {
+	stdout := make(chan string)
+	stderr := make(chan string)
+	result := make(chan error, 1)
+	result <- nil
+	go func() {
+		stdout <- "stdout line"
+		stderr <- "stderr line"
+		close(r.outputRead)
+		close(stdout)
+		close(stderr)
+	}()
+	return &run.Result{OutputScanners: &run.StreamOutput{StdOut: stdout, StdErr: stderr, Result: result}}, nil
+}
+
+func TestLaunchScriptRunnerWaitsForOutput(t *testing.T) {
+	runner := &lateOutputRunner{outputRead: make(chan struct{})}
+	setupTestRunner(t, runner)
+	mdsClient := &MDSClient{instanceEnable: true}
+
+	if err := launchScriptRunner(t.Context(), mdsClient, "startup"); err != nil {
+		t.Fatalf("launchScriptRunner(ctx, %+v, %q) failed: %v", mdsClient, "startup", err)
+	}
+	select {
+	case <-runner.outputRead:
+	default:
+		t.Errorf("launchScriptRunner(ctx, %+v, %q) returned before reading the script runner output", mdsClient, "startup")
 	}
 }

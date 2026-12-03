@@ -17,10 +17,12 @@
 package run
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -554,13 +556,27 @@ func TestTimeoutError(t *testing.T) {
 	}
 }
 
+// numberedLines returns "line 1" through "line n".
+func numberedLines(n int) []string {
+	var lines []string
+	for i := 1; i <= n; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	return lines
+}
+
 func TestStreamOutput(t *testing.T) {
 	ctx := context.Background()
+
+	// longLineLen is longer than bufio.MaxScanTokenSize, so a line of this
+	// length is sent as one full chunk and then the rest.
+	const longLineLen = bufio.MaxScanTokenSize + 100
 
 	test := []struct {
 		name       string
 		cmd        string
 		args       []string
+		readDelay  time.Duration
 		wantStdout []string
 		wantStderr []string
 		startErr   bool
@@ -586,6 +602,40 @@ func TestStreamOutput(t *testing.T) {
 			wantStderr: []string{"14", "16", "18"},
 		},
 		{
+			name: "slow_reader_gets_last_line",
+			cmd:  "bash",
+			// The last line is written, and the command exits, while the reader is
+			// still busy with the earlier lines.
+			args:       []string{"-c", "for i in {1..10}; do echo $i; done; sleep 0.05; echo last"},
+			readDelay:  10 * time.Millisecond,
+			wantStdout: []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "last"},
+		},
+		{
+			name: "final_lines_right_before_exit",
+			cmd:  "bash",
+			// A burst of output, then two final lines and an immediate exit with no
+			// trailing sleep.
+			args:       []string{"-c", `for i in {1..200}; do echo "line $i"; done; echo "Script completed successfully"; echo "Exiting with code 0"`},
+			readDelay:  5 * time.Millisecond,
+			wantStdout: append(numberedLines(200), "Script completed successfully", "Exiting with code 0"),
+		},
+		{
+			name: "long_line_sent_in_chunks",
+			cmd:  "bash",
+			// A line longer than bufio.MaxScanTokenSize, then more lines and exit 0.
+			args:       []string{"-c", fmt.Sprintf(`head -c %d /dev/zero | tr '\0' x; echo; echo tail1; echo tail2`, longLineLen)},
+			wantStdout: []string{strings.Repeat("x", bufio.MaxScanTokenSize), strings.Repeat("x", longLineLen-bufio.MaxScanTokenSize), "tail1", "tail2"},
+		},
+		{
+			name: "long_line_after_burst_slow_reader",
+			cmd:  "bash",
+			// The command writes the long line and exits while the reader is still
+			// busy with the earlier lines.
+			args:       []string{"-c", fmt.Sprintf(`for i in {1..200}; do echo "line $i"; done; head -c %d /dev/zero | tr '\0' x; echo; echo tail`, longLineLen)},
+			readDelay:  2 * time.Millisecond,
+			wantStdout: append(numberedLines(200), strings.Repeat("x", bufio.MaxScanTokenSize), strings.Repeat("x", longLineLen-bufio.MaxScanTokenSize), "tail"),
+		},
+		{
 			name:    "cmd_fails",
 			cmd:     "bash",
 			args:    []string{"-c", "exit 2"},
@@ -598,10 +648,11 @@ func TestStreamOutput(t *testing.T) {
 		},
 	}
 
-	scan := func(in <-chan string) []string {
+	scan := func(in <-chan string, delay time.Duration) []string {
 		var out []string
 		for s := range in {
 			out = append(out, s)
+			time.Sleep(delay)
 		}
 		return out
 	}
@@ -626,20 +677,28 @@ func TestStreamOutput(t *testing.T) {
 			var gotStderr []string
 
 			wg := sync.WaitGroup{}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				gotStdout = scan(res.OutputScanners.StdOut)
-			}()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				gotStderr = scan(res.OutputScanners.StdErr)
-			}()
+			wg.Go(func() {
+				gotStdout = scan(res.OutputScanners.StdOut, tc.readDelay)
+			})
+			wg.Go(func() {
+				gotStderr = scan(res.OutputScanners.StdErr, tc.readDelay)
+			})
 
 			err = <-res.OutputScanners.Result
 			if (err != nil) != tc.wantErr {
 				t.Errorf("command exited with error: %v, want error: %t", err, tc.wantErr)
+			}
+
+			// Result is sent only after both output channels are closed.
+			for name, ch := range map[string]<-chan string{"StdOut": res.OutputScanners.StdOut, "StdErr": res.OutputScanners.StdErr} {
+				select {
+				case line, ok := <-ch:
+					if ok {
+						t.Errorf("run.WithContext(%+v): %s sent %q after Result, want it closed before Result", opts, name, line)
+					}
+				default:
+					t.Errorf("run.WithContext(%+v): %s is still open after Result, want it closed before Result", opts, name)
+				}
 			}
 
 			wg.Wait()
@@ -649,6 +708,127 @@ func TestStreamOutput(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantStderr, gotStderr); diff != "" {
 				t.Errorf("command ran with stderr diff (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// backgroundPIDFile returns a path for a test script to write the PID of a
+// background process to, and kills that process when the test ends.
+func backgroundPIDFile(t *testing.T) string {
+	t.Helper()
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	// Cleanups run in reverse order, so this runs before t.TempDir's cleanup
+	// removes pidFile.
+	t.Cleanup(func() {
+		data, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Errorf("os.ReadFile(%q) failed: %v, want the script to write its background PID to it", pidFile, err)
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			t.Errorf("strconv.Atoi(%q) failed: %v", data, err)
+			return
+		}
+		p, err := os.FindProcess(pid)
+		if err != nil {
+			t.Errorf("os.FindProcess(%d) failed: %v", pid, err)
+			return
+		}
+		// The process may have already exited.
+		_ = p.Kill()
+	})
+	return pidFile
+}
+
+func TestStreamOutputBackgroundProcess(t *testing.T) {
+	// waitDelay must be long enough for the scanners to read the command's own
+	// output on slow (for example, TSAN) builds, and well under the 3s sleep in
+	// drops_output_after_wait_delay and the 10s limit on elapsed time below.
+	const waitDelay = 500 * time.Millisecond
+
+	// Each script writes the PID of its background process (or subshell) to
+	// the file named by $1, so the test can kill it when it ends.
+	tests := []struct {
+		name         string
+		script       string
+		wantStdout   []string
+		wantStderr   []string
+		wantExitCode int
+	}{
+		{
+			// The background sleep inherits stdout and stderr and keeps both open
+			// after bash exits.
+			name:       "holds_stdout_and_stderr",
+			script:     `sleep 30 & echo $! > "$1"; echo done`,
+			wantStdout: []string{"done"},
+		},
+		{
+			// Stdout closes when bash exits, only stderr stays open.
+			name:       "holds_stderr_only",
+			script:     `sleep 30 > /dev/null & echo $! > "$1"; echo out; echo err >&2`,
+			wantStdout: []string{"out"},
+			wantStderr: []string{"err"},
+		},
+		{
+			// The background process writes after waitDelay, when its output is no
+			// longer read.
+			name:       "drops_output_after_wait_delay",
+			script:     `(sleep 3; echo late) & echo $! > "$1"; echo done`,
+			wantStdout: []string{"done"},
+		},
+		{
+			// The command's own exit code is kept when its output is still open.
+			name:         "keeps_exit_code",
+			script:       `sleep 30 & echo $! > "$1"; echo done; exit 2`,
+			wantStdout:   []string{"done"},
+			wantExitCode: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// bash -c sets $0 and $1 from the arguments after the script.
+			opts := Options{OutputType: OutputStream, Name: "bash", Args: []string{"-c", tc.script, "bash", backgroundPIDFile(t)}}
+			start := time.Now()
+			res, err := streamOutput(t.Context(), opts, waitDelay)
+			if err != nil {
+				t.Fatalf("streamOutput(ctx, %+v, %v) failed: %v", opts, waitDelay, err)
+			}
+
+			var gotStdout, gotStderr []string
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for line := range res.OutputScanners.StdOut {
+					gotStdout = append(gotStdout, line)
+				}
+			})
+			wg.Go(func() {
+				for line := range res.OutputScanners.StdErr {
+					gotStderr = append(gotStderr, line)
+				}
+			})
+
+			err = <-res.OutputScanners.Result
+			gotExitCode := 0
+			if xerr, ok := AsExitError(err); ok {
+				gotExitCode = xerr.ExitCode()
+			} else if err != nil {
+				t.Errorf("streamOutput(ctx, %+v, %v) result = %v, want nil or an ExitError", opts, waitDelay, err)
+			}
+			if gotExitCode != tc.wantExitCode {
+				t.Errorf("streamOutput(ctx, %+v, %v) exit code = %d, want %d", opts, waitDelay, gotExitCode, tc.wantExitCode)
+			}
+			wg.Wait()
+			if elapsed := time.Since(start); elapsed > 10*time.Second {
+				t.Errorf("streamOutput(ctx, %+v, %v) result took %v, want less than 10s", opts, waitDelay, elapsed)
+			}
+			if diff := cmp.Diff(tc.wantStdout, gotStdout); diff != "" {
+				t.Errorf("streamOutput(ctx, %+v, %v) stdout diff (-want +got):\n%s", opts, waitDelay, diff)
+			}
+			if diff := cmp.Diff(tc.wantStderr, gotStderr); diff != "" {
+				t.Errorf("streamOutput(ctx, %+v, %v) stderr diff (-want +got):\n%s", opts, waitDelay, diff)
 			}
 		})
 	}
