@@ -34,6 +34,7 @@ import (
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/service"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/run"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/utils/file"
+	"github.com/google/go-cmp/cmp"
 	"gopkg.in/ini.v1"
 )
 
@@ -991,8 +992,8 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 
 			for _, nic := range nicConfigs {
 				filePath := mockSystemd.networkFile(nic.Interface.Name())
-				if _, err := mockSystemd.writeEthernetConfig(nic, filePath, nic.Index == 0 /* primary interface? */); err != nil {
-					t.Fatalf("unexpected error: %v", err)
+				if _, err := mockSystemd.writeEthernetConfig(nic, filePath, ethernetConfigOptions{primary: nic.Index == 0, useMTU: true}); err != nil {
+					t.Fatalf("writeEthernetConfig(%s) unexpected error: %v", nic.Interface.Name(), err)
 				}
 			}
 
@@ -1041,11 +1042,19 @@ func TestSystemdNetworkdConfig(t *testing.T) {
 						Actual: %s`, file.Name(), tc.expectedDHCP[i], sections.Network.DHCP)
 				}
 
-				// For non-primary interfaces, check DNSDefaultRoute field.
+				// Verify [DHCPv4] UseMTU and route settings.
+				wantDHCPv4 := &networkdDHCPConfig{
+					UseMTU: boolPtr(true),
+				}
 				if i != 0 {
 					if sections.Network.DNSDefaultRoute {
-						t.Errorf("%s, a secondary interface, has DNSDefaultRoute set", file.Name())
+						t.Errorf("writeEthernetConfig(%s) DNSDefaultRoute = true, want false", file.Name())
 					}
+					wantDHCPv4.RoutesToDNS = boolPtr(false)
+					wantDHCPv4.RoutesToNTP = boolPtr(false)
+				}
+				if diff := cmp.Diff(wantDHCPv4, sections.DHCPv4); diff != "" {
+					t.Errorf("writeEthernetConfig(%s) DHCPv4 diff (-want +got):\n%s", file.Name(), diff)
 				}
 			}
 			// Cleanup.
@@ -1297,8 +1306,9 @@ func TestSetup(t *testing.T) {
 						DNSDefaultRoute: false,
 					},
 					DHCPv4: &networkdDHCPConfig{
-						RoutesToDNS: false,
-						RoutesToNTP: false,
+						RoutesToDNS: boolPtr(false),
+						RoutesToNTP: boolPtr(false),
+						UseMTU:      boolPtr(true),
 					},
 				}
 				if _, err := configData.write(configPath); err != nil {
@@ -1564,28 +1574,137 @@ func TestVlanSetup(t *testing.T) {
 	}
 }
 
+func TestSetup_UpgradesLegacyConfigWithoutUseMTU(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) unexpected error: %v", err)
+	}
+
+	configDir := filepath.Join(t.TempDir(), "systemd", "network")
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) unexpected error: %v", configDir, err)
+	}
+
+	mod := &Module{
+		configDir:          configDir,
+		dhcpLeasesDir:      filepath.Join(configDir, "nonexistent-leases"),
+		networkCtlKeys:     DefaultNetworkCtlKeys,
+		priority:           defaultSystemdNetworkdPriority,
+		deprecatedPriority: deprecatedPriority,
+		dhcpTimeout:        time.Second,
+	}
+
+	// Simulate an existing secondary NIC config written before UseMTU was added.
+	configPath := mod.networkFile("gpu0rdma0")
+	legacyCfg := `[Match]
+Name = gpu0rdma0
+
+[Network]
+DHCP            = ipv4
+DNSDefaultRoute = false
+
+[DHCPv4]
+RoutesToDNS = false
+RoutesToNTP = false
+`
+	if err := os.WriteFile(configPath, []byte(legacyCfg), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) unexpected error: %v", configPath, err)
+	}
+
+	oldRunner := run.Client
+	mockRunner := &runMock{
+		callback: func(context.Context, run.Options) (*run.Result, error) {
+			return &run.Result{}, nil
+		},
+	}
+	run.Client = mockRunner
+	t.Cleanup(func() { run.Client = oldRunner })
+
+	opts := service.NewOptions(nil, []*nic.Configuration{
+		{
+			Interface: &ethernet.Interface{
+				NameOp: func() string { return "gpu0rdma0" },
+			},
+			Index: 1,
+		},
+	})
+
+	if err := mod.Setup(t.Context(), opts, false); err != nil {
+		t.Fatalf("Setup() unexpected error: %v", err)
+	}
+	if len(mockRunner.seenOpts) != 1 || mockRunner.seenOpts[0].Name != "networkctl" {
+		t.Fatalf("Setup() commands = %+v, want 1 networkctl reload", mockRunner.seenOpts)
+	}
+
+	parsed := new(testNetworkdConfig)
+	if err := ini.MapTo(parsed, configPath); err != nil {
+		t.Fatalf("ini.MapTo(%q) unexpected error: %v", configPath, err)
+	}
+	wantDHCPv4 := &networkdDHCPConfig{
+		RoutesToDNS: boolPtr(false),
+		RoutesToNTP: boolPtr(false),
+		UseMTU:      boolPtr(true),
+	}
+	if diff := cmp.Diff(wantDHCPv4, parsed.DHCPv4); diff != "" {
+		t.Errorf("Setup(gpu0rdma0) DHCPv4 diff (-want +got):\n%s", diff)
+	}
+
+	// Second Setup() should be a no-op with no reload.
+	mockRunner.seenOpts = nil
+	if err := mod.Setup(t.Context(), opts, false); err != nil {
+		t.Fatalf("second Setup() unexpected error: %v", err)
+	}
+	if len(mockRunner.seenOpts) != 0 {
+		t.Errorf("second Setup() commands = %+v, want 0 (idempotent)", mockRunner.seenOpts)
+	}
+}
+
 func TestWriteDropins(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) unexpected error: %v", err)
+	}
+	oldManagePrimary := cfg.Retrieve().NetworkInterfaces.ManagePrimaryNIC
+	cfg.Retrieve().NetworkInterfaces.ManagePrimaryNIC = true
+	t.Cleanup(func() {
+		cfg.Retrieve().NetworkInterfaces.ManagePrimaryNIC = oldManagePrimary
+	})
+
 	tests := []struct {
-		name    string
-		opts    *service.Options
-		wantErr bool
+		name       string
+		opts       *service.Options
+		wantErr    bool
+		wantFiles  []string
+		wantDHCPv4 map[string]*networkdDHCPConfig
 	}{
 		{
-			name:    "empty-success",
+			name:    "empty_success",
 			opts:    &service.Options{},
 			wantErr: false,
 		},
 		{
-			name: "success",
+			name: "primary_and_secondary_omit_use_mtu",
 			opts: service.NewOptions(nil, []*nic.Configuration{
-				&nic.Configuration{
+				{
 					Interface: &ethernet.Interface{
-						NameOp: func() string { return "iface" },
+						NameOp: func() string { return "eth0" },
+					},
+					Index: 0,
+				},
+				{
+					Interface: &ethernet.Interface{
+						NameOp: func() string { return "eth1" },
 					},
 					Index: 1,
 				},
 			}),
-			wantErr: false,
+			wantErr:   false,
+			wantFiles: []string{"eth0", "eth1"},
+			wantDHCPv4: map[string]*networkdDHCPConfig{
+				"eth0": nil,
+				"eth1": {
+					RoutesToDNS: boolPtr(false),
+					RoutesToNTP: boolPtr(false),
+				},
+			},
 		},
 	}
 
@@ -1608,9 +1727,32 @@ func TestWriteDropins(t *testing.T) {
 				deprecatedPriority: deprecatedPriority,
 			}
 
-			_, err := mod.WriteDropins(tc.opts.NICConfigs(), "default-prefix")
+			changed, err := mod.WriteDropins(tc.opts.NICConfigs(), "default-prefix")
 			if (err == nil) == tc.wantErr {
-				t.Errorf("WriteDropins() = %v, want %v", err, tc.wantErr)
+				t.Fatalf("WriteDropins() = %v, want error? %v", err, tc.wantErr)
+			}
+			if len(tc.wantFiles) > 0 && !changed {
+				t.Errorf("first WriteDropins() changed = false, want true")
+			}
+
+			for _, iface := range tc.wantFiles {
+				fPath := mod.dropinFile("default-prefix", iface)
+				parsed := new(testNetworkdConfig)
+				if err := ini.MapTo(parsed, fPath); err != nil {
+					t.Fatalf("ini.MapTo(%q) unexpected error: %v", fPath, err)
+				}
+				if diff := cmp.Diff(tc.wantDHCPv4[iface], parsed.DHCPv4); diff != "" {
+					t.Errorf("WriteDropins(%s) DHCPv4 diff (-want +got):\n%s", iface, diff)
+				}
+			}
+
+			// Second call must be idempotent.
+			changed, err = mod.WriteDropins(tc.opts.NICConfigs(), "default-prefix")
+			if err != nil {
+				t.Fatalf("second WriteDropins() unexpected error: %v", err)
+			}
+			if changed {
+				t.Errorf("second WriteDropins() changed = true, want false")
 			}
 		})
 	}
