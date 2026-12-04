@@ -651,7 +651,7 @@ func TestIsGRPCServiceEnabled(t *testing.T) {
 			name:           "GRPCFailedPrecondition",
 			grpcErr:        status.Error(codes.FailedPrecondition, "test error"),
 			wantEnabled:    false,
-			expectedStatus: ServiceUnavailable,
+			expectedStatus: ServiceUnknown,
 		},
 		{
 			name:           "GRPCDeadlineExceeded",
@@ -705,6 +705,66 @@ func TestIsGRPCServiceEnabled(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIsGRPCServiceEnabledRecoversAfterFailedPrecondition(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	t.Cleanup(func() { cfg.Load(nil) })
+
+	testServer := &mockWorkloadIdentityServer{
+		getWorkloadCertificatesErrFn: func(reqCount int) error {
+			if reqCount == 1 {
+				return status.Error(codes.FailedPrecondition, "Workload certificates feature is not enabled.")
+			}
+			return nil
+		},
+	}
+	addr, stop := startTestGRPCServer(t, testServer)
+	t.Cleanup(stop)
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("net.SplitHostPort(%q) failed: %v", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("strconv.Atoi(%q) failed: %v", portStr, err)
+	}
+
+	config := cfg.Retrieve()
+	config.MWLID.Enabled = true
+	config.MWLID.ServiceIP = host
+	config.MWLID.ServicePort = port
+
+	job := &RefresherJob{}
+
+	// Initial transient FailedPrecondition returns false without latching.
+	if got := job.isGRPCServiceEnabled(t.Context()); got {
+		t.Errorf("isGRPCServiceEnabled() on first probe = %v, want false", got)
+	}
+	if gotStatus := job.serverStatus(); gotStatus != ServiceUnknown {
+		t.Errorf("serverStatus() after FailedPrecondition = %v, want %v", gotStatus, ServiceUnknown)
+	}
+
+	// Subsequent probe re-queries the server and latches ServiceAvailable on success.
+	if got := job.isGRPCServiceEnabled(t.Context()); !got {
+		t.Errorf("isGRPCServiceEnabled() on recovery probe = %v, want true", got)
+	}
+	if gotStatus := job.serverStatus(); gotStatus != ServiceAvailable {
+		t.Errorf("serverStatus() after recovery = %v, want %v", gotStatus, ServiceAvailable)
+	}
+	if testServer.reqCount != 2 {
+		t.Errorf("testServer.reqCount = %d, want 2", testServer.reqCount)
+	}
+
+	// Once ServiceAvailable, subsequent calls return cached status without re-probing.
+	if got := job.isGRPCServiceEnabled(t.Context()); !got {
+		t.Errorf("isGRPCServiceEnabled() after ServiceAvailable = %v, want true", got)
+	}
+	if testServer.reqCount != 2 {
+		t.Errorf("testServer.reqCount after cached call = %d, want 2", testServer.reqCount)
 	}
 }
 
