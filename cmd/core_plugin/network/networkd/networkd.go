@@ -106,18 +106,23 @@ type networkdRoute struct {
 }
 
 // networkdDHCPConfig contains the dhcp specific configurations for a
-// systemd network configuration. RouteToDNS and RouteToNTP are present
-// only in context of [DHCPv4].
+// systemd network configuration. RoutesToDNS, RoutesToNTP, and UseMTU are
+// present only in context of [DHCPv4].
 // https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html#RoutesToDNS=
 // https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html#RoutesToNTP=
+// https://www.freedesktop.org/software/systemd/man/latest/systemd.network.html#UseMTU=
 type networkdDHCPConfig struct {
 	// RoutesToDNS defines if routes to the DNS servers received from the DHCP
 	// should be configured/installed.
-	RoutesToDNS bool
+	RoutesToDNS *bool `ini:",omitempty"`
 
 	// RoutesToNTP defines if routes to the NTP servers received from the DHCP
 	// should be configured/installed.
-	RoutesToNTP bool
+	RoutesToNTP *bool `ini:",omitempty"`
+
+	// UseMTU defines if the MTU received from the DHCP server should be applied
+	// to the link.
+	UseMTU *bool `ini:",omitempty"`
 }
 
 // Module implements systemd-networkd configuration handler for Linux.
