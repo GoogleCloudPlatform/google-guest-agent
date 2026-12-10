@@ -62,13 +62,8 @@ type Status int
 
 const (
 	// ServiceUnknown means the gRPC service availability is unknown. This is
-	// used when we've attempted to connect to the service but it failed with a
-	// non-permanent error.
+	// used before the service has been reached or when a probe fails.
 	ServiceUnknown Status = iota
-	// ServiceUnavailable means the gRPC service is unavailable. This is set when
-	// we successfully connect to the service but it responds with a non-OK
-	// FAILED_PRECONDITION error.
-	ServiceUnavailable
 	// ServiceAvailable means the gRPC service is available.
 	ServiceAvailable
 )
@@ -424,8 +419,8 @@ func (j *RefresherJob) isGRPCServiceEnabled(ctx context.Context) bool {
 		return false
 	}
 
-	if currStatus := j.serverStatus(); currStatus != ServiceUnknown {
-		return currStatus == ServiceAvailable
+	if j.serverStatus() == ServiceAvailable {
+		return true
 	}
 
 	conn, err := j.newClient(ctx)
@@ -449,9 +444,10 @@ func (j *RefresherJob) isGRPCServiceEnabled(ctx context.Context) bool {
 
 	st, ok := status.FromError(err)
 	if ok && st.Code() == codes.FailedPrecondition {
-		// We got a permanent error, gRPC server is unavailable.
+		// FailedPrecondition may be transient (for example, before workload
+		// identity configuration is synced on the host), so leave status as
+		// ServiceUnknown to re-probe on subsequent refresh cycles.
 		galog.Debugf("MWLID gRPC server is unavailable: [%v], MDS will be used for cert refresh.", err)
-		j.setStatus(ServiceUnavailable)
 		return false
 	}
 
