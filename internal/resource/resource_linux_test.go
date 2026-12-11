@@ -18,6 +18,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,10 +31,12 @@ type constraintTestOpts struct {
 	overrideAll bool
 	// cgroupVersion dictates the cgroup version fs to mock.
 	cgroupVersion int
-	// hasCPUController indicates if cgroupv1 has the cpu controller.
+	// hasCPUController indicates if the cpu controller is enabled.
 	hasCPUController bool
-	// hasMemoryController indicates if cgroupv1 has the memory controller.
+	// hasMemoryController indicates if the memory controller is enabled.
 	hasMemoryController bool
+	// rootControllers overrides root cgroup.controllers content for cgroupv2 when non-empty.
+	rootControllers string
 }
 
 func constraintTestSetup(t *testing.T, opts constraintTestOpts) (ConstraintClient, string) {
@@ -81,7 +84,11 @@ func constraintTestSetup(t *testing.T, opts constraintTestOpts) (ConstraintClien
 	if opts.hasMemoryController || opts.overrideAll {
 		controllers = append(controllers, "memory")
 	}
-	if err := os.WriteFile(filepath.Join(testCgroupDir, "cgroup.controllers"), []byte("cpu memory"), 0755); err != nil {
+	rootControllers := opts.rootControllers
+	if rootControllers == "" {
+		rootControllers = "cpu memory"
+	}
+	if err := os.WriteFile(filepath.Join(testCgroupDir, "cgroup.controllers"), []byte(rootControllers), 0755); err != nil {
 		t.Fatalf("failed to write cgroup.controllers file: %v", err)
 	}
 
@@ -159,32 +166,54 @@ func TestInitCgroupv1(t *testing.T) {
 // cgroupv1.
 func TestApplyResourceConstraintsV1(t *testing.T) {
 	tests := []struct {
-		name      string
-		opts      constraintTestOpts
-		expectErr bool
+		name         string
+		opts         constraintTestOpts
+		maxCPUUsage  int32
+		wantCPU      bool
+		wantCPUQuota string
+		wantMemory   bool
 	}{
 		{
-			name: "success",
+			name: "both_controllers",
 			opts: constraintTestOpts{
 				cgroupVersion:       1,
 				hasCPUController:    true,
 				hasMemoryController: true,
 			},
+			maxCPUUsage:  10,
+			wantCPU:      true,
+			wantCPUQuota: "10000",
+			wantMemory:   true,
 		},
 		{
-			name:      "miss-cpu-controller",
-			opts:      constraintTestOpts{cgroupVersion: 1, hasMemoryController: true},
-			expectErr: true,
+			name: "max_cpu_100",
+			opts: constraintTestOpts{
+				cgroupVersion:       1,
+				hasCPUController:    true,
+				hasMemoryController: true,
+			},
+			maxCPUUsage:  100,
+			wantCPU:      true,
+			wantCPUQuota: "100000",
+			wantMemory:   true,
 		},
 		{
-			name:      "miss-memory-controller",
-			opts:      constraintTestOpts{cgroupVersion: 1, hasCPUController: true},
-			expectErr: true,
+			name:        "missing_cpu_controller",
+			opts:        constraintTestOpts{cgroupVersion: 1, hasMemoryController: true},
+			maxCPUUsage: 10,
+			wantMemory:  true,
 		},
 		{
-			name:      "miss-cpu-and-memory-controllers",
-			opts:      constraintTestOpts{cgroupVersion: 1},
-			expectErr: true,
+			name:         "missing_memory_controller",
+			opts:         constraintTestOpts{cgroupVersion: 1, hasCPUController: true},
+			maxCPUUsage:  10,
+			wantCPU:      true,
+			wantCPUQuota: "10000",
+		},
+		{
+			name:        "missing_both_controllers",
+			opts:        constraintTestOpts{cgroupVersion: 1},
+			maxCPUUsage: 10,
 		},
 	}
 
@@ -192,94 +221,98 @@ func TestApplyResourceConstraintsV1(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			c, cgroupsDir := constraintTestSetup(t, test.opts)
 			testName := "testPlugin_A"
-			testConstraint := Constraint{1, testName, 50000, 10}
+			testConstraint := Constraint{PID: 1, Name: testName, MaxMemoryUsage: 50000, MaxCPUUsage: test.maxCPUUsage}
 
-			// Apply constraints and check errors.
-			err := c.Apply(testConstraint)
-			if err != nil {
-				if !test.expectErr {
-					t.Fatalf("Apply(ctx, %+v) returned unexpected err %v, expected nil", testConstraint, err)
+			if err := c.Apply(testConstraint); err != nil {
+				t.Fatalf("Apply(%+v) = %v, want nil", testConstraint, err)
+			}
+
+			// Guard against writing directly under cgroupsDir when a controller name is empty.
+			rootPluginDir := filepath.Join(cgroupsDir, testName)
+			if _, err := os.Stat(rootPluginDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", rootPluginDir, err)
+			}
+
+			cpuDir := filepath.Join(cgroupsDir, "cpu", testName)
+			if test.wantCPU {
+				procsContents, err := os.ReadFile(filepath.Join(cpuDir, "cgroup.procs"))
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(cpuDir, "cgroup.procs"), err)
 				}
-				return
-			}
-			if test.expectErr {
-				t.Fatalf("Apply(ctx, %+v) returned nil, expected err", testConstraint)
-			}
-
-			// Check that the mock test cgroup fs has the correct files written.
-			// First check the fake CPU controller.
-			files, err := os.ReadDir(filepath.Join(cgroupsDir, "cpu"))
-			if err != nil {
-				t.Fatalf("failed to read cpu directory: %v", err)
-			}
-
-			// See if a group was created for it.
-			for _, file := range files {
-				if file.IsDir() {
-					continue
+				if string(procsContents) != "1" {
+					t.Errorf("cpu cgroup.procs = %q, want %q", string(procsContents), "1")
 				}
-				if file.Name() != testName {
-					t.Fatalf("plugin cgroup %q for cpu was not created", file.Name())
+				cpuPeriodContents, err := os.ReadFile(filepath.Join(cpuDir, "cpu.cfs_period_us"))
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(cpuDir, "cpu.cfs_period_us"), err)
 				}
-			}
-			// Check that a cgroup.procs file was written with the PID.
-			procsContents, err := os.ReadFile(filepath.Join(cgroupsDir, "cpu", testName, "cgroup.procs"))
-			if err != nil {
-				t.Fatalf("failed to read cgroup.procs file: %v", err)
-			}
-			if string(procsContents) != "1" {
-				t.Fatalf("cgroup.procs file for test plugin should contain 1.")
-			}
-
-			// Now check the fake memory controller.
-			files, err = os.ReadDir(filepath.Join(cgroupsDir, "memory"))
-			if err != nil {
-				t.Fatalf("failed to read cpu directory: %v", err)
-			}
-
-			// See if a group was created for it.
-			for _, file := range files {
-				if file.IsDir() {
-					continue
+				if string(cpuPeriodContents) != "100000" {
+					t.Errorf("cpu.cfs_period_us = %q, want %q", string(cpuPeriodContents), "100000")
 				}
-				if file.Name() != testName {
-					t.Fatalf("plugin cgroup %q for memory was not created", file.Name())
+				cpuQuotaContents, err := os.ReadFile(filepath.Join(cpuDir, "cpu.cfs_quota_us"))
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(cpuDir, "cpu.cfs_quota_us"), err)
 				}
+				if string(cpuQuotaContents) != test.wantCPUQuota {
+					t.Errorf("cpu.cfs_quota_us = %q, want %q", string(cpuQuotaContents), test.wantCPUQuota)
+				}
+			} else if _, err := os.Stat(cpuDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", cpuDir, err)
 			}
 
-			// Check that a cgroup.procs file was written with the PID.
-			procsContents, err = os.ReadFile(filepath.Join(cgroupsDir, "memory", testName, "cgroup.procs"))
-			if err != nil {
-				t.Fatalf("failed to read cgroup.procs file: %v", err)
+			memDir := filepath.Join(cgroupsDir, "memory", testName)
+			if test.wantMemory {
+				procsContents, err := os.ReadFile(filepath.Join(memDir, "cgroup.procs"))
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(memDir, "cgroup.procs"), err)
+				}
+				if string(procsContents) != "1" {
+					t.Errorf("memory cgroup.procs = %q, want %q", string(procsContents), "1")
+				}
+				memoryContents, err := os.ReadFile(filepath.Join(memDir, "memory.limit_in_bytes"))
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(memDir, "memory.limit_in_bytes"), err)
+				}
+				if string(memoryContents) != "50000" {
+					t.Errorf("memory.limit_in_bytes = %q, want %q", string(memoryContents), "50000")
+				}
+			} else if _, err := os.Stat(memDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", memDir, err)
 			}
-			if string(procsContents) != "1" {
-				t.Fatalf("cgroup.procs file for test plugin should contain 1.")
-			}
+		})
+	}
+}
 
-			// Verify the memory file contains the correct contents.
-			memoryContents, err := os.ReadFile(filepath.Join(cgroupsDir, "memory", testName, "memory.limit_in_bytes"))
-			if err != nil {
-				t.Fatalf("failed to read memory.max file: %v", err)
-			}
-			if string(memoryContents) != "50000" {
-				t.Fatalf("memory.max file for test plugin should contain 50000.")
-			}
+func TestApplyResourceConstraintsV1InvalidCPU(t *testing.T) {
+	tests := []struct {
+		name string
+		opts constraintTestOpts
+	}{
+		{
+			name: "cpu_controller_enabled",
+			opts: constraintTestOpts{cgroupVersion: 1, hasCPUController: true, hasMemoryController: true},
+		},
+		{
+			name: "cpu_controller_disabled",
+			opts: constraintTestOpts{cgroupVersion: 1, hasMemoryController: true},
+		},
+	}
 
-			// Verify both CPU files.
-			cpuPeriodContents, err := os.ReadFile(filepath.Join(cgroupsDir, "cpu", testName, "cpu.cfs_period_us"))
-			if err != nil {
-				t.Fatalf("failed to read cpu.cfs_period_us file: %v", err)
-			}
-			if string(cpuPeriodContents) != "100000" {
-				t.Fatalf("cpu.cfs_period_us file for test plugin should contain 100000.")
-			}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, cgroupsDir := constraintTestSetup(t, test.opts)
+			constraint := Constraint{PID: 1, Name: "testPlugin_Invalid", MaxMemoryUsage: 50000, MaxCPUUsage: 101}
 
-			cpuQuotaContents, err := os.ReadFile(filepath.Join(cgroupsDir, "cpu", testName, "cpu.cfs_quota_us"))
-			if err != nil {
-				t.Fatalf("failed to read cpu.cfs_quota_us file: %v", err)
+			if err := c.Apply(constraint); err == nil { // if NO error
+				t.Fatalf("Apply(%+v) = nil, want non-nil error", constraint)
 			}
-			if string(cpuQuotaContents) != "10000" {
-				t.Fatalf("cpu.cfs_quota_us file for test plugin should contain 10000.")
+			for _, dir := range []string{
+				filepath.Join(cgroupsDir, "cpu", constraint.Name),
+				filepath.Join(cgroupsDir, "memory", constraint.Name),
+			} {
+				if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", dir, err)
+				}
 			}
 		})
 	}
@@ -287,101 +320,258 @@ func TestApplyResourceConstraintsV1(t *testing.T) {
 
 func TestApplyResourceConstraintsV2(t *testing.T) {
 	tests := []struct {
-		name      string
-		opts      constraintTestOpts
-		expectErr bool
+		name               string
+		opts               constraintTestOpts
+		constraint         Constraint
+		wantCgroup         bool
+		wantCPU            bool
+		wantCPUMax         string
+		wantMemory         bool
+		wantSubtreeControl string
 	}{
 		{
-			name: "success",
+			name: "both_controllers",
 			opts: constraintTestOpts{
 				cgroupVersion:       2,
 				hasCPUController:    true,
 				hasMemoryController: true,
 			},
+			constraint:         Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000, MaxCPUUsage: 10},
+			wantCgroup:         true,
+			wantCPU:            true,
+			wantCPUMax:         "10000 100000",
+			wantMemory:         true,
+			wantSubtreeControl: "+cpu +memory",
 		},
 		{
-			name:      "miss-cpu-controller",
-			opts:      constraintTestOpts{cgroupVersion: 2, hasMemoryController: true},
-			expectErr: true,
+			name: "max_cpu_100",
+			opts: constraintTestOpts{
+				cgroupVersion:       2,
+				hasCPUController:    true,
+				hasMemoryController: true,
+			},
+			constraint:         Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000, MaxCPUUsage: 100},
+			wantCgroup:         true,
+			wantCPU:            true,
+			wantCPUMax:         "100000 100000",
+			wantMemory:         true,
+			wantSubtreeControl: "+cpu +memory",
 		},
 		{
-			name:      "miss-memory-controller",
-			opts:      constraintTestOpts{cgroupVersion: 2, hasCPUController: true},
-			expectErr: true,
+			name:               "cpu_not_delegated_in_root_subtree_control",
+			opts:               constraintTestOpts{cgroupVersion: 2, hasMemoryController: true},
+			constraint:         Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000, MaxCPUUsage: 10},
+			wantCgroup:         true,
+			wantMemory:         true,
+			wantSubtreeControl: "+memory",
 		},
 		{
-			name:      "miss-cpu-and-memory-controllers",
-			opts:      constraintTestOpts{cgroupVersion: 2},
-			expectErr: true,
+			name:               "memory_not_delegated_in_root_subtree_control",
+			opts:               constraintTestOpts{cgroupVersion: 2, hasCPUController: true},
+			constraint:         Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000, MaxCPUUsage: 10},
+			wantCgroup:         true,
+			wantCPU:            true,
+			wantCPUMax:         "10000 100000",
+			wantSubtreeControl: "+cpu",
+		},
+		{
+			name:               "memory_disabled_in_root_controllers",
+			opts:               constraintTestOpts{cgroupVersion: 2, hasCPUController: true, hasMemoryController: true, rootControllers: "cpu"},
+			constraint:         Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000, MaxCPUUsage: 10},
+			wantCgroup:         true,
+			wantCPU:            true,
+			wantCPUMax:         "10000 100000",
+			wantSubtreeControl: "+cpu",
+		},
+		{
+			name:       "missing_both_controllers",
+			opts:       constraintTestOpts{cgroupVersion: 2},
+			constraint: Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000, MaxCPUUsage: 10},
+		},
+		{
+			name:       "memory_constraint_with_memory_controller_disabled",
+			opts:       constraintTestOpts{cgroupVersion: 2, hasCPUController: true},
+			constraint: Constraint{PID: 1, Name: "testPlugin_B", MaxMemoryUsage: 50000},
+		},
+		{
+			name:       "zero_constraints",
+			opts:       constraintTestOpts{cgroupVersion: 2, hasCPUController: true, hasMemoryController: true},
+			constraint: Constraint{PID: 1, Name: "testPlugin_B"},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			c, cgroupsDir := constraintTestSetup(t, test.opts)
-			testName := "testPlugin_B"
-			testConstraint := Constraint{1, testName, 50000, 10}
-
-			err := c.Apply(testConstraint)
+			rootSubtreePath := filepath.Join(cgroupsDir, "cgroup.subtree_control")
+			wantRootSubtree, err := os.ReadFile(rootSubtreePath)
 			if err != nil {
-				if !test.expectErr {
-					t.Fatalf("applyResourceConstraints(ctx, %+v) returned unexpected err %v, expected nil", testConstraint, err)
+				t.Fatalf("initial os.ReadFile(%q) = %v, want nil", rootSubtreePath, err)
+			}
+
+			if err := c.Apply(test.constraint); err != nil {
+				t.Fatalf("Apply(%+v) = %v, want nil", test.constraint, err)
+			}
+
+			gotRootSubtree, err := os.ReadFile(rootSubtreePath)
+			if err != nil {
+				t.Fatalf("post-Apply os.ReadFile(%q) = %v, want nil", rootSubtreePath, err)
+			}
+			if string(gotRootSubtree) != string(wantRootSubtree) {
+				t.Errorf("root cgroup.subtree_control = %q, want unchanged %q", string(gotRootSubtree), string(wantRootSubtree))
+			}
+
+			guestAgentDir := filepath.Join(cgroupsDir, guestAgentCgroupDir)
+			pluginDir := filepath.Join(guestAgentDir, test.constraint.Name)
+			if !test.wantCgroup {
+				if _, err := os.Stat(guestAgentDir); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", guestAgentDir, err)
 				}
 				return
 			}
-			if test.expectErr {
-				t.Fatalf("applyResourceConstraints(ctx, %+v) returned nil, expected err", testConstraint)
-			}
 
-			// Check that the mock test cgroup fs has the correct files written.
-			// First check the group was created.
-			files, err := os.ReadDir(filepath.Join(cgroupsDir, guestAgentCgroupDir))
+			subtreeContents, err := os.ReadFile(filepath.Join(guestAgentDir, "cgroup.subtree_control"))
 			if err != nil {
-				t.Fatalf("failed to read cgroup directory for guest agent: %v", err)
+				t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(guestAgentDir, "cgroup.subtree_control"), err)
+			}
+			if string(subtreeContents) != test.wantSubtreeControl {
+				t.Errorf("guest_agent cgroup.subtree_control = %q, want %q", string(subtreeContents), test.wantSubtreeControl)
 			}
 
-			// Verify the cgroup was created for the test plugin.
-			var foundFile bool
-			for _, file := range files {
-				if !file.IsDir() {
-					continue
-				}
-				if file.Name() == testName {
-					foundFile = true
-					break
-				}
-			}
-			if !foundFile {
-				t.Fatalf("cgroup directory for test plugin %q was not created", testName)
-			}
-
-			// Verify the procs file.
-			procsContents, err := os.ReadFile(filepath.Join(cgroupsDir, guestAgentCgroupDir, testName, "cgroup.procs"))
+			procsContents, err := os.ReadFile(filepath.Join(pluginDir, "cgroup.procs"))
 			if err != nil {
-				t.Fatalf("failed to read cgroup.procs file for test plugin: %v", err)
+				t.Fatalf("os.ReadFile(%q) = %v, want nil", filepath.Join(pluginDir, "cgroup.procs"), err)
 			}
 			if string(procsContents) != "1" {
-				t.Fatalf("cgroup.procs file for test plugin should contain 1.")
+				t.Errorf("cgroup.procs = %q, want %q", string(procsContents), "1")
 			}
 
-			// Verify the memory.max file.
-			memoryContents, err := os.ReadFile(filepath.Join(cgroupsDir, guestAgentCgroupDir, testName, "memory.max"))
-			if err != nil {
-				t.Fatalf("failed to read memory.max file for test plugin: %v", err)
-			}
-			if string(memoryContents) != "50000" {
-				t.Fatalf("memory.max file got %s, expected 50000", string(memoryContents))
+			memFile := filepath.Join(pluginDir, "memory.max")
+			if test.wantMemory {
+				memoryContents, err := os.ReadFile(memFile)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", memFile, err)
+				}
+				if string(memoryContents) != "50000" {
+					t.Errorf("memory.max = %q, want %q", string(memoryContents), "50000")
+				}
+			} else if _, err := os.Stat(memFile); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", memFile, err)
 			}
 
-			// Verify the cpu.max file.
-			cpuMaxContents, err := os.ReadFile(filepath.Join(cgroupsDir, guestAgentCgroupDir, testName, "cpu.max"))
-			if err != nil {
-				t.Fatalf("failed to read cpu.max file for test plugin: %v", err)
-			}
-			if string(cpuMaxContents) != "10000 100000" {
-				t.Fatalf("cpu.max file got %s, expected \"10000 100000\".", string(cpuMaxContents))
+			cpuFile := filepath.Join(pluginDir, "cpu.max")
+			if test.wantCPU {
+				cpuMaxContents, err := os.ReadFile(cpuFile)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) = %v, want nil", cpuFile, err)
+				}
+				if string(cpuMaxContents) != test.wantCPUMax {
+					t.Errorf("cpu.max = %q, want %q", string(cpuMaxContents), test.wantCPUMax)
+				}
+			} else if _, err := os.Stat(cpuFile); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", cpuFile, err)
 			}
 		})
+	}
+}
+
+func TestApplyResourceConstraintsV2ExistingSubtreeControl(t *testing.T) {
+	tests := []struct {
+		name               string
+		existingSubtree    string
+		wantSubtreeControl string
+	}{
+		{
+			name:               "adds_missing_controller",
+			existingSubtree:    "memory",
+			wantSubtreeControl: "+cpu +memory",
+		},
+		{
+			name:               "keeps_already_delegated_controllers",
+			existingSubtree:    "cpu memory",
+			wantSubtreeControl: "cpu memory",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, cgroupsDir := constraintTestSetup(t, constraintTestOpts{cgroupVersion: 2, hasCPUController: true, hasMemoryController: true})
+			guestAgentDir := filepath.Join(cgroupsDir, guestAgentCgroupDir)
+			if err := os.MkdirAll(guestAgentDir, 0755); err != nil {
+				t.Fatalf("os.MkdirAll(%q) = %v, want nil", guestAgentDir, err)
+			}
+			subtreeFile := filepath.Join(guestAgentDir, "cgroup.subtree_control")
+			if err := os.WriteFile(subtreeFile, []byte(test.existingSubtree), 0755); err != nil {
+				t.Fatalf("os.WriteFile(%q) = %v, want nil", subtreeFile, err)
+			}
+
+			constraint := Constraint{PID: 1, Name: "testPlugin_Update", MaxMemoryUsage: 50000, MaxCPUUsage: 10}
+			if err := c.Apply(constraint); err != nil {
+				t.Fatalf("Apply(%+v) = %v, want nil", constraint, err)
+			}
+
+			got, err := os.ReadFile(subtreeFile)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) = %v, want nil", subtreeFile, err)
+			}
+			if string(got) != test.wantSubtreeControl {
+				t.Errorf("guest_agent cgroup.subtree_control = %q, want %q", string(got), test.wantSubtreeControl)
+			}
+		})
+	}
+}
+
+func TestApplyResourceConstraintsV2InvalidCPU(t *testing.T) {
+	tests := []struct {
+		name string
+		opts constraintTestOpts
+	}{
+		{
+			name: "cpu_controller_enabled",
+			opts: constraintTestOpts{cgroupVersion: 2, hasCPUController: true, hasMemoryController: true},
+		},
+		{
+			name: "cpu_controller_disabled",
+			opts: constraintTestOpts{cgroupVersion: 2, hasMemoryController: true},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, cgroupsDir := constraintTestSetup(t, test.opts)
+			constraint := Constraint{PID: 1, Name: "testPlugin_Invalid", MaxMemoryUsage: 50000, MaxCPUUsage: 101}
+
+			if err := c.Apply(constraint); err == nil { // if NO error
+				t.Fatalf("Apply(%+v) = nil, want non-nil error", constraint)
+			}
+			guestAgentDir := filepath.Join(cgroupsDir, guestAgentCgroupDir)
+			if _, err := os.Stat(guestAgentDir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", guestAgentDir, err)
+			}
+		})
+	}
+}
+
+func TestRemoveConstraintV1MissingController(t *testing.T) {
+	c, cgroupsDir := constraintTestSetup(t, constraintTestOpts{cgroupVersion: 1, hasMemoryController: true})
+	unrelatedDir := filepath.Join(cgroupsDir, "testPlugin_A")
+	if err := os.MkdirAll(unrelatedDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) = %v, want nil", unrelatedDir, err)
+	}
+	constraint := Constraint{PID: 1, Name: "testPlugin_A", MaxMemoryUsage: 50000, MaxCPUUsage: 10}
+	if err := c.Apply(constraint); err != nil {
+		t.Fatalf("Apply(%+v) = %v, want nil", constraint, err)
+	}
+
+	if err := c.RemoveConstraint(t.Context(), constraint.Name); err != nil {
+		t.Fatalf("RemoveConstraint(%q) = %v, want nil", constraint.Name, err)
+	}
+	memDir := filepath.Join(cgroupsDir, "memory", constraint.Name)
+	if _, err := os.Stat(memDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("os.Stat(%q) = %v, want os.ErrNotExist", memDir, err)
+	}
+	if _, err := os.Stat(unrelatedDir); err != nil {
+		t.Errorf("unrelated root dir os.Stat(%q) = %v, want nil", unrelatedDir, err)
 	}
 }
 

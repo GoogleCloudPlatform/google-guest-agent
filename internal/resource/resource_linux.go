@@ -124,15 +124,17 @@ func initCgroupv1(cgroupsDir string) (*cgroupv1Client, error) {
 	}, nil
 }
 
+func writeCgroupProcs(controllerDir string, pid int) error {
+	procsFile := filepath.Join(controllerDir, "cgroup.procs")
+	if err := os.WriteFile(procsFile, []byte(strconv.Itoa(pid)), 0755); err != nil {
+		return fmt.Errorf("writing cgroup.procs: %w", err)
+	}
+	return nil
+}
+
 func writeCPUControllerConfig(controllerDir string, constraint Constraint, version cgroupVersion) error {
 	if constraint.MaxCPUUsage > 100 {
 		return fmt.Errorf("MaxCPUUsage must be <= 100, got %d", constraint.MaxCPUUsage)
-	}
-
-	// Write a pids file containing the plugin's PID. This moves this process to
-	// this subgroup.
-	if err := os.WriteFile(filepath.Join(controllerDir, "cgroup.procs"), []byte(strconv.Itoa(constraint.PID)), 0755); err != nil {
-		return fmt.Errorf("failed to write cpu cgroup.procs file: %w", err)
 	}
 
 	// Write file to constrain CPU usage.
@@ -142,15 +144,15 @@ func writeCPUControllerConfig(controllerDir string, constraint Constraint, versi
 	switch version {
 	case cgroupv1:
 		if err := os.WriteFile(filepath.Join(controllerDir, "cpu.cfs_quota_us"), []byte(strconv.Itoa(cpuCycles)), 0755); err != nil {
-			return fmt.Errorf("failed to write cpu.limit_in_cycles file: %v", err)
+			return fmt.Errorf("writing cpu.cfs_quota_us: %w", err)
 		}
 		if err := os.WriteFile(filepath.Join(controllerDir, "cpu.cfs_period_us"), []byte(strconv.Itoa(maxCycles)), 0755); err != nil {
-			return fmt.Errorf("failed to write cpu.limit_in_cycles file: %v", err)
+			return fmt.Errorf("writing cpu.cfs_period_us: %w", err)
 		}
 	case cgroupv2:
 		fileContents := fmt.Sprintf("%d %d", cpuCycles, maxCycles)
 		if err := os.WriteFile(filepath.Join(controllerDir, "cpu.max"), []byte(fileContents), 0755); err != nil {
-			return fmt.Errorf("failed to write cpu.max file: %v", err)
+			return fmt.Errorf("writing cpu.max: %w", err)
 		}
 	}
 
@@ -158,13 +160,6 @@ func writeCPUControllerConfig(controllerDir string, constraint Constraint, versi
 }
 
 func writeMemoryControllerConfig(controllerDir string, constraint Constraint, memoryLimitFile string) error {
-	// Write a pids file containing the plugin's PID. This moves this process to
-	// this subgroup.
-	procsFile := filepath.Join(controllerDir, "cgroup.procs")
-	if err := os.WriteFile(procsFile, []byte(strconv.Itoa(constraint.PID)), 0755); err != nil {
-		return fmt.Errorf("failed to write memory cgroup.procs file: %w", err)
-	}
-
 	// Write a file to limit memory usage.
 	memoryFile := filepath.Join(controllerDir, memoryLimitFile)
 	if err := os.WriteFile(memoryFile, []byte(strconv.Itoa(int(constraint.MaxMemoryUsage))), 0755); err != nil {
@@ -176,133 +171,183 @@ func writeMemoryControllerConfig(controllerDir string, constraint Constraint, me
 // Apply applies resource constraints to the process with the given PID using
 // cgroupv1.
 func (c cgroupv1Client) Apply(constraint Constraint) error {
-	if constraint.MaxCPUUsage != 0 && constraint.MaxMemoryUsage != 0 {
-		// If we want to set both limits, but one of the controllers do not exist,
-		// use fallback option for consistency.
-		if c.cpuController == "" && c.memoryController == "" {
-			return fmt.Errorf("failed to find both cpu and memory controllers")
-		}
+	if constraint.MaxCPUUsage > 100 {
+		return fmt.Errorf("MaxCPUUsage must be <= 100, got %d", constraint.MaxCPUUsage)
 	}
-
-	// Write CPU controller configs if MaxCPUUsage is set.
 	if constraint.MaxCPUUsage != 0 {
-		if c.cpuController == "" {
-			return fmt.Errorf("failed to find cpu controller")
-		}
-		cpuControllerDir := filepath.Join(c.cgroupsDir, c.cpuController, constraint.Name)
-		if err := os.MkdirAll(cpuControllerDir, 0755); err != nil {
-			return fmt.Errorf("failed to create cgroup cpu controller directory: %w", err)
-		}
-		if err := writeCPUControllerConfig(cpuControllerDir, constraint, cgroupv1); err != nil {
+		if err := c.applyCPU(constraint); err != nil {
 			return err
 		}
 	}
-	// Write memory controller configs if MaxMemoryUsage is set.
 	if constraint.MaxMemoryUsage != 0 {
-		if c.memoryController == "" {
-			return fmt.Errorf("failed to find memory controller")
-		}
-		memoryControllerDir := filepath.Join(c.cgroupsDir, c.memoryController, constraint.Name)
-		if err := os.MkdirAll(memoryControllerDir, 0755); err != nil {
-			return fmt.Errorf("failed to create cgroup memory controller directory: %w", err)
-		}
-		if err := writeMemoryControllerConfig(memoryControllerDir, constraint, c.memoryLimitFile); err != nil {
+		if err := c.applyMemory(constraint); err != nil {
 			return err
 		}
 	}
-
 	return nil
+}
+
+func (c cgroupv1Client) applyCPU(constraint Constraint) error {
+	if c.cpuController == "" {
+		galog.Warnf("Cgroup CPU controller is disabled, skipping CPU constraint for %q", constraint.Name)
+		return nil
+	}
+	cpuControllerDir := filepath.Join(c.cgroupsDir, c.cpuController, constraint.Name)
+	if err := os.MkdirAll(cpuControllerDir, 0755); err != nil {
+		return fmt.Errorf("creating cgroup cpu controller directory: %w", err)
+	}
+	if err := writeCPUControllerConfig(cpuControllerDir, constraint, cgroupv1); err != nil {
+		return err
+	}
+	return writeCgroupProcs(cpuControllerDir, constraint.PID)
+}
+
+func (c cgroupv1Client) applyMemory(constraint Constraint) error {
+	if c.memoryController == "" {
+		galog.Warnf("Cgroup memory controller is disabled, skipping memory constraint for %q", constraint.Name)
+		return nil
+	}
+	memoryControllerDir := filepath.Join(c.cgroupsDir, c.memoryController, constraint.Name)
+	if err := os.MkdirAll(memoryControllerDir, 0755); err != nil {
+		return fmt.Errorf("creating cgroup memory controller directory: %w", err)
+	}
+	if err := writeMemoryControllerConfig(memoryControllerDir, constraint, c.memoryLimitFile); err != nil {
+		return err
+	}
+	return writeCgroupProcs(memoryControllerDir, constraint.PID)
 }
 
 // RemoveConstraint removes resource constraints from the process with the given
 // name using cgroupv1.
 func (c cgroupv1Client) RemoveConstraint(ctx context.Context, name string) error {
-	if err := removeCgroup(ctx, filepath.Join(c.cgroupsDir, c.cpuController, name)); err != nil {
-		return err
+	var errs []error
+	if c.cpuController != "" {
+		if err := removeCgroup(ctx, filepath.Join(c.cgroupsDir, c.cpuController, name)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.memoryController != "" {
+		if err := removeCgroup(ctx, filepath.Join(c.cgroupsDir, c.memoryController, name)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// cgroupControllers records which cgroupv2 controllers are present or needed.
+type cgroupControllers struct {
+	cpu    bool
+	memory bool
+}
+
+// readEnabledControllers reads a cgroupv2 controller list file such as
+// cgroup.controllers or cgroup.subtree_control.
+func readEnabledControllers(path string) (cgroupControllers, error) {
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return cgroupControllers{}, err
+	}
+	fields := strings.Fields(string(contents))
+	return cgroupControllers{
+		cpu:    slices.Contains(fields, "cpu"),
+		memory: slices.Contains(fields, "memory"),
+	}, nil
+}
+
+// ensureSubtreeControl enables the available controllers in a child cgroup's
+// cgroup.subtree_control file when any needed controller is not yet delegated.
+func ensureSubtreeControl(path string, enabled, needed cgroupControllers) error {
+	cur, err := readEnabledControllers(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading subtree_control: %w", err)
+	}
+	if (!needed.cpu || cur.cpu) && (!needed.memory || cur.memory) {
+		return nil
 	}
 
-	return removeCgroup(ctx, filepath.Join(c.cgroupsDir, c.memoryController, name))
+	var controllers []string
+	if enabled.cpu {
+		controllers = append(controllers, "+cpu")
+	}
+	if enabled.memory {
+		controllers = append(controllers, "+memory")
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(controllers, " ")), 0755); err != nil {
+		return fmt.Errorf("writing subtree_control: %w", err)
+	}
+	return nil
+}
+
+func controllerSkipReason(available bool) string {
+	if !available {
+		return "disabled in root cgroup.controllers"
+	}
+	return "not delegated in root cgroup.subtree_control"
 }
 
 // Apply applies resource constraints to the process with the given PID using
 // cgroupv2.
 func (c cgroupv2Client) Apply(constraint Constraint) error {
-	// Check that the controller we need are actually enabled.
-	// The controllers file should contain both the cpu and memory controllers.
-	controlContents, err := os.ReadFile(filepath.Join(c.cgroupsDir, "cgroup.controllers"))
+	if constraint.MaxCPUUsage > 100 {
+		return fmt.Errorf("MaxCPUUsage must be <= 100, got %d", constraint.MaxCPUUsage)
+	}
+	if constraint.MaxCPUUsage == 0 && constraint.MaxMemoryUsage == 0 {
+		return nil
+	}
+
+	// Check which controllers are available and delegated by the root cgroup.
+	avail, err := readEnabledControllers(filepath.Join(c.cgroupsDir, "cgroup.controllers"))
 	if err != nil {
-		return fmt.Errorf("failed to read cgroup.controllers file: %w", err)
+		return fmt.Errorf("reading cgroup.controllers: %w", err)
 	}
-	controlContentsSplit := strings.Fields(string(controlContents))
-	cpuEnabled := slices.Contains(controlContentsSplit, "cpu")
-	memoryEnabled := slices.Contains(controlContentsSplit, "memory")
-
-	// Now check that the subtree_control file enables cpu and memory controllers.
-	subtreeControlContents, err := os.ReadFile(filepath.Join(c.cgroupsDir, "cgroup.subtree_control"))
+	sub, err := readEnabledControllers(filepath.Join(c.cgroupsDir, "cgroup.subtree_control"))
 	if err != nil {
-		return fmt.Errorf("failed to read cgroup.subtree_control file: %w", err)
+		return fmt.Errorf("reading cgroup.subtree_control: %w", err)
 	}
-	subtreeControlContentsSplit := strings.Fields(string(subtreeControlContents))
-	cpuEnabled = cpuEnabled && !slices.Contains(subtreeControlContentsSplit, "-cpu") && slices.Contains(subtreeControlContentsSplit, "cpu")
-	memoryEnabled = memoryEnabled && !slices.Contains(subtreeControlContentsSplit, "-memory") && slices.Contains(subtreeControlContentsSplit, "memory")
-
-	// Make the guest_agent cgroup dir.
-	// Only make and setup the directory if one of the controllers are enabled.
-	if cpuEnabled || memoryEnabled {
-		guestAgentDir := filepath.Join(c.cgroupsDir, guestAgentCgroupDir)
-
-		// Only try to create the guest-agent directory if it doesn't exist.
-		if !file.Exists(guestAgentDir, file.TypeDir) {
-			if err := os.MkdirAll(filepath.Join(c.cgroupsDir, guestAgentCgroupDir), 0755); err != nil {
-				return fmt.Errorf("failed to create guest_agent cgroup: %w", err)
-			}
-
-			subtreeControl := make([]string, 0)
-			if cpuEnabled {
-				subtreeControl = append(subtreeControl, "+cpu")
-			}
-			if memoryEnabled {
-				subtreeControl = append(subtreeControl, "+memory")
-			}
-
-			// Ensure the proper controllers are enabled.
-			guestAgentControlFile := filepath.Join(c.cgroupsDir, guestAgentCgroupDir, "cgroup.subtree_control")
-			if err := os.WriteFile(guestAgentControlFile, []byte(strings.Join(subtreeControl, " ")), 0755); err != nil {
-				return fmt.Errorf("failed to write cgroup.subtree_control file: %w", err)
-			}
-		}
+	enabled := cgroupControllers{
+		cpu:    avail.cpu && sub.cpu,
+		memory: avail.memory && sub.memory,
 	}
 
-	if constraint.MaxCPUUsage != 0 && constraint.MaxMemoryUsage != 0 {
-		if !cpuEnabled && !memoryEnabled {
-			return fmt.Errorf("both cpu and memory controllers disabled")
-		}
+	needed := cgroupControllers{
+		cpu:    constraint.MaxCPUUsage != 0,
+		memory: constraint.MaxMemoryUsage != 0,
 	}
-	if constraint.MaxCPUUsage != 0 || constraint.MaxMemoryUsage != 0 {
-		// Create a cgroup directory for all things guest-agent related.
-		pluginPath := filepath.Join(c.cgroupsDir, guestAgentCgroupDir, constraint.Name)
-		if err := os.MkdirAll(pluginPath, 0755); err != nil {
-			return fmt.Errorf("failed to create cgroup directory for %s: %v", constraint.Name, err)
-		}
+	if needed.cpu && !enabled.cpu {
+		galog.Warnf("Cgroup CPU controller is %s, skipping CPU constraint for %q", controllerSkipReason(avail.cpu), constraint.Name)
+		needed.cpu = false
+	}
+	if needed.memory && !enabled.memory {
+		galog.Warnf("Cgroup memory controller is %s, skipping memory constraint for %q", controllerSkipReason(avail.memory), constraint.Name)
+		needed.memory = false
+	}
+	if !needed.cpu && !needed.memory {
+		return nil
+	}
 
-		if constraint.MaxCPUUsage != 0 {
-			if !cpuEnabled {
-				return fmt.Errorf("cpu controller disabled")
-			}
-			if err := writeCPUControllerConfig(pluginPath, constraint, cgroupv2); err != nil {
-				return err
-			}
-		}
-		if constraint.MaxMemoryUsage != 0 {
-			if !memoryEnabled {
-				return fmt.Errorf("memory controller disabled")
-			}
-			if err := writeMemoryControllerConfig(pluginPath, constraint, c.memoryLimitFile); err != nil {
-				return err
-			}
+	guestAgentDir := filepath.Join(c.cgroupsDir, guestAgentCgroupDir)
+	if err := os.MkdirAll(guestAgentDir, 0755); err != nil {
+		return fmt.Errorf("creating guest_agent cgroup: %w", err)
+	}
+	if err := ensureSubtreeControl(filepath.Join(guestAgentDir, "cgroup.subtree_control"), enabled, needed); err != nil {
+		return err
+	}
+
+	pluginPath := filepath.Join(guestAgentDir, constraint.Name)
+	if err := os.MkdirAll(pluginPath, 0755); err != nil {
+		return fmt.Errorf("creating cgroup directory for %s: %w", constraint.Name, err)
+	}
+	if needed.cpu {
+		if err := writeCPUControllerConfig(pluginPath, constraint, cgroupv2); err != nil {
+			return err
 		}
 	}
-	return nil
+	if needed.memory {
+		if err := writeMemoryControllerConfig(pluginPath, constraint, c.memoryLimitFile); err != nil {
+			return err
+		}
+	}
+	return writeCgroupProcs(pluginPath, constraint.PID)
 }
 
 // RemoveConstraint removes a resource constraint from the process with the
