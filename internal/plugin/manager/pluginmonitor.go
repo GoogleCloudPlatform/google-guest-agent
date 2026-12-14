@@ -131,9 +131,18 @@ func (m *PluginMonitor) healthCheck(ctx context.Context) *pcpb.Status {
 
 	galog.Warnf("Plugin health check failed for %s: %v", m.ID(), err)
 
+	// One failed health check, such as a timeout caused by a short stall, does
+	// not mean the plugin crashed. Reconnect and check again before reporting a
+	// crash.
+	if m.plugin.IsRunning(ctx) {
+		galog.Infof("Plugin %s passed the health re-check, not reporting a crash", m.plugin.FullName())
+		m.plugin.setState(acpb.CurrentPluginStates_RUNNING)
+		return nil
+	}
+
 	sendEvent(ctx, m.plugin, acpb.PluginEventMessage_PLUGIN_CRASHED, fmt.Sprintf("Plugin health check failed: [%v]. Plugin logs: %s", err, readPluginLogs(m.plugin.logfile())))
 	m.plugin.setState(acpb.CurrentPluginStates_CRASHED)
-	if err := connectOrReLaunch(ctx, m.plugin); err != nil {
+	if err := m.plugin.runSteps(ctx, relaunchWorkflow(ctx, m.plugin)); err != nil {
 		// Each crash or failed attempt would send an ACS event.
 		// ACS will send a message to remove plugin/stop trying based on failed attempts.
 		// Just log the error and keep retrying to launch a plugin on next execution.
