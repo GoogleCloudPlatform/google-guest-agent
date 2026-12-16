@@ -18,6 +18,8 @@ package network
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/cfg"
@@ -29,10 +31,19 @@ import (
 )
 
 type testRunner struct {
-	hasExtraRoutes bool
+	hasExtraRoutes    bool
+	failMissingRoutes bool
+	failExtraRoutes   bool
 }
 
 func (tr testRunner) WithContext(ctx context.Context, opts run.Options) (*run.Result, error) {
+	isExtraQuery := slices.Contains(opts.Args, "proto")
+	if !isExtraQuery && tr.failMissingRoutes {
+		return nil, errors.New("missing routes query failed")
+	}
+	if isExtraQuery && tr.failExtraRoutes {
+		return nil, errors.New("extra routes query failed")
+	}
 	var out string
 	if tr.hasExtraRoutes {
 		out = "local 10.128.0.23 dev eth0 proto 66 scope host\nlocal 10.0.0.1/23 dev eth0 proto 66 scope host\n"
@@ -63,10 +74,12 @@ func TestRouteChanged(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		nicConfigs     []*nic.Configuration
-		hasExtraRoutes bool
-		want           bool
+		name              string
+		nicConfigs        []*nic.Configuration
+		hasExtraRoutes    bool
+		failMissingRoutes bool
+		failExtraRoutes   bool
+		want              bool
 	}{
 		{
 			name: "no-change-empty-extra-addresses",
@@ -140,12 +153,42 @@ func TestRouteChanged(t *testing.T) {
 			hasExtraRoutes: true,
 			want:           true,
 		},
+		{
+			name: "missing-routes-error-continues",
+			nicConfigs: []*nic.Configuration{
+				{
+					Interface: &ethernet.Interface{
+						NameOp: func() string { return "eth0" },
+					},
+					ExtraAddresses: &address.ExtraAddresses{},
+				},
+			},
+			failMissingRoutes: true,
+			want:              false,
+		},
+		{
+			name: "extra-routes-error-continues",
+			nicConfigs: []*nic.Configuration{
+				{
+					Interface: &ethernet.Interface{
+						NameOp: func() string { return "eth0" },
+					},
+					ExtraAddresses: &address.ExtraAddresses{},
+				},
+			},
+			failExtraRoutes: true,
+			want:            false,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			oldClient := run.Client
-			run.Client = testRunner{hasExtraRoutes: test.hasExtraRoutes}
+			run.Client = testRunner{
+				hasExtraRoutes:    test.hasExtraRoutes,
+				failMissingRoutes: test.failMissingRoutes,
+				failExtraRoutes:   test.failExtraRoutes,
+			}
 			t.Cleanup(func() {
 				run.Client = oldClient
 			})

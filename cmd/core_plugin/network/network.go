@@ -27,7 +27,6 @@ import (
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/metadata"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/address"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/nic"
-	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/route"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/wsfc"
 
 	acmpb "github.com/GoogleCloudPlatform/google-guest-agent/internal/acp/proto/google_guest_agent/acp"
@@ -234,32 +233,5 @@ func (mod *module) networkMetadataChanged(mds *metadata.Descriptor, config *cfg.
 		return true
 	}
 
-	return false
-}
-
-// routeChanged returns true if the route metadata has changed, or if the routes
-// present on the system have changed from what is expected based on the network
-// interfaces configuration.
-func (mod *module) routeChanged(ctx context.Context, nicConfigs []*nic.Configuration) bool {
-	for _, nic := range nicConfigs {
-		if nic.Invalid || nic.Interface == nil {
-			continue
-		}
-		wantedRoutes := nic.ExtraAddresses.MergedMap()
-
-		if missing, err := route.MissingRoutes(ctx, nic.Interface.Name(), wantedRoutes); err != nil {
-			galog.V(2).Debugf("Failed to get missing routes for interface %q: %v", nic.Interface.Name(), err)
-			continue
-		} else if len(missing) > 0 {
-			return true
-		}
-
-		if extra, err := route.ExtraRoutes(ctx, nic.Interface.Name(), wantedRoutes); err != nil {
-			galog.V(2).Debugf("Failed to get extra routes for interface %q: %v", nic.Interface.Name(), err)
-			continue
-		} else if len(extra) > 0 {
-			return true
-		}
-	}
 	return false
 }

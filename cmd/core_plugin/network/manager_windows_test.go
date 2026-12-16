@@ -17,14 +17,22 @@
 package network
 
 import (
+	"errors"
 	"net"
+	"net/netip"
+	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/mocking"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/address"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/ethernet"
+	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/nic"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/reg"
+	"github.com/google/go-cmp/cmp"
 	"golang.org/x/exp/maps"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestReadRegistryIPAddressSuccess(t *testing.T) {
@@ -163,4 +171,829 @@ func TestNicCurrentState(t *testing.T) {
 		})
 	}
 
+}
+
+func TestManagerSetup(t *testing.T) {
+	errNIC0 := errors.New("nic0 addrs failed")
+	errNIC1 := errors.New("nic1 add failed")
+
+	newTestInterface := func(addrs []string, addrsErr error) *ethernet.Interface {
+		return &ethernet.Interface{
+			NameOp:      func() string { return "eth0" },
+			DeviceIndex: func() int { return 1 },
+			AddrsOp: func() ([]net.Addr, error) {
+				if addrsErr != nil {
+					return nil, addrsErr
+				}
+				var res []net.Addr
+				for _, addr := range addrs {
+					res = append(res, mocking.TestAddr{Addr: addr, NetworkName: "eth0"})
+				}
+				return res, nil
+			},
+		}
+	}
+
+	tests := []struct {
+		name         string
+		nics         []*nic.Configuration
+		addErr       error
+		wantErr      bool
+		wantJoined   []error
+		wantAddCount int
+	}{
+		{
+			name: "nil_interface_non_fatal",
+			nics: []*nic.Configuration{
+				{
+					MacAddr: "00:00:5e:00:53:01",
+					ExtraAddresses: &address.ExtraAddresses{
+						ForwardedIPs: address.NewIPAddressMap([]string{"192.0.2.10/32"}, nil),
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "returns_joined_nic_errors_and_continues",
+			nics: []*nic.Configuration{
+				{
+					Index:     0,
+					MacAddr:   "00:00:5e:00:53:01",
+					Interface: newTestInterface(nil, errNIC0),
+					ExtraAddresses: &address.ExtraAddresses{
+						ForwardedIPs: address.NewIPAddressMap([]string{"192.0.2.10/32"}, nil),
+					},
+				},
+				{
+					Index:     1,
+					MacAddr:   "00:00:5e:00:53:02",
+					Interface: newTestInterface([]string{"192.0.2.1/24"}, nil),
+					ExtraAddresses: &address.ExtraAddresses{
+						ForwardedIPs: address.NewIPAddressMap([]string{"192.0.2.11/32"}, nil),
+					},
+				},
+			},
+			addErr:       errNIC1,
+			wantErr:      true,
+			wantJoined:   []error{errNIC0, errNIC1},
+			wantAddCount: 1,
+		},
+		{
+			name: "all_nics_succeed",
+			nics: []*nic.Configuration{
+				{
+					MacAddr:   "00:00:5e:00:53:01",
+					Interface: newTestInterface([]string{"192.0.2.1/24"}, nil),
+					ExtraAddresses: &address.ExtraAddresses{
+						ForwardedIPs: address.NewIPAddressMap([]string{"192.0.2.10/32"}, nil),
+					},
+				},
+			},
+			wantErr:      false,
+			wantAddCount: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origAdd := addUnicastIP
+			origRead := readRegistryMulti
+			origWrite := writeRegistryMulti
+			origDelVal := deleteRegistryValue
+			t.Cleanup(func() {
+				addUnicastIP = origAdd
+				readRegistryMulti = origRead
+				writeRegistryMulti = origWrite
+				deleteRegistryValue = origDelVal
+			})
+
+			addCalls := 0
+			addUnicastIP = func(_ *address.IPAddr, _ uint32) error {
+				addCalls++
+				return tc.addErr
+			}
+			readRegistryMulti = func(_, _ string) ([]string, error) {
+				return nil, registry.ErrNotExist
+			}
+			writeRegistryMulti = func(_, _ string, _ []string) error {
+				return nil
+			}
+			deleteRegistryValue = func(_, _ string) error {
+				return registry.ErrNotExist
+			}
+
+			err := managerSetup(t.Context(), tc.nics, networkChanged{})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("managerSetup() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			for _, wantErr := range tc.wantJoined {
+				if !errors.Is(err, wantErr) {
+					t.Errorf("managerSetup() error = %v, want errors.Is(..., %v)", err, wantErr)
+				}
+			}
+			if addCalls != tc.wantAddCount {
+				t.Errorf("managerSetup() addUnicastIP calls = %d, want %d", addCalls, tc.wantAddCount)
+			}
+		})
+	}
+}
+
+func TestNICSetup(t *testing.T) {
+	const (
+		testMAC       = "00:00:5e:00:53:01"
+		testLegacyMAC = "00005e005301"
+	)
+
+	errDelete := errors.New("delete unicast failed")
+	errWrite := errors.New("registry write failed")
+	errLegacyDel := errors.New("legacy delete failed")
+
+	tests := []struct {
+		name              string
+		presentAddrs      []string
+		registryAddrs     []string
+		legacyAddrs       []string
+		wantedForwarded   []string
+		deleteErr         error
+		writeErr          error
+		legacyDeleteErr   error
+		wantErr           error
+		wantAdded         []string
+		wantDeleted       []string
+		wantRegistry      []string
+		wantLegacyDelKey  string
+		wantLegacyDelName string
+		wantWriteCalled   bool
+	}{
+		{
+			name:            "adds_missing_vip_and_updates_registry",
+			presentAddrs:    []string{"192.0.2.1/24"},
+			registryAddrs:   []string{"192.0.2.10"},
+			wantedForwarded: []string{"192.0.2.10/32"},
+			wantAdded:       []string{"192.0.2.10"},
+			wantRegistry:    []string{"192.0.2.10"},
+			wantWriteCalled: true,
+		},
+		{
+			name:          "removes_present_unwanted_vip_and_updates_registry",
+			presentAddrs:  []string{"192.0.2.1/24", "192.0.2.10/32", "192.0.2.11/32"},
+			registryAddrs: []string{"192.0.2.10", "192.0.2.11"},
+			wantedForwarded: []string{
+				"192.0.2.11/32",
+			},
+			wantDeleted:     []string{"192.0.2.10"},
+			wantRegistry:    []string{"192.0.2.11"},
+			wantWriteCalled: true,
+		},
+		{
+			name:            "cleans_stale_registry_when_ip_already_absent",
+			presentAddrs:    []string{"192.0.2.1/24"},
+			registryAddrs:   []string{"192.0.2.10"},
+			wantDeleted:     nil,
+			wantRegistry:    nil,
+			wantWriteCalled: true,
+		},
+		{
+			name:            "records_already_present_wanted_vip_in_registry",
+			presentAddrs:    []string{"192.0.2.1/24", "192.0.2.10/32"},
+			wantedForwarded: []string{"192.0.2.10/32"},
+			wantAdded:       nil,
+			wantRegistry:    []string{"192.0.2.10"},
+			wantWriteCalled: true,
+		},
+		{
+			name:            "propagates_delete_unicast_ip_error",
+			presentAddrs:    []string{"192.0.2.1/24", "192.0.2.10/32"},
+			registryAddrs:   []string{"192.0.2.10"},
+			deleteErr:       errDelete,
+			wantErr:         errDelete,
+			wantDeleted:     []string{"192.0.2.10"},
+			wantWriteCalled: false,
+		},
+		{
+			name:            "propagates_registry_write_error_without_deleting_legacy",
+			presentAddrs:    []string{"192.0.2.1/24"},
+			legacyAddrs:     []string{"192.0.2.10"},
+			wantedForwarded: []string{"192.0.2.10/32"},
+			writeErr:        errWrite,
+			wantErr:         errWrite,
+			wantAdded:       []string{"192.0.2.10"},
+			wantRegistry:    []string{"192.0.2.10"},
+			wantWriteCalled: true,
+		},
+		{
+			name:              "migrates_legacy_colonless_registry_value",
+			presentAddrs:      []string{"192.0.2.1/24", "192.0.2.10/32"},
+			legacyAddrs:       []string{"192.0.2.10"},
+			wantedForwarded:   []string{"192.0.2.10/32"},
+			wantRegistry:      []string{"192.0.2.10"},
+			wantLegacyDelKey:  registryAddressKey,
+			wantLegacyDelName: testLegacyMAC,
+			wantWriteCalled:   true,
+		},
+		{
+			name:              "propagates_legacy_registry_delete_error",
+			presentAddrs:      []string{"192.0.2.1/24", "192.0.2.10/32"},
+			legacyAddrs:       []string{"192.0.2.10"},
+			wantedForwarded:   []string{"192.0.2.10/32"},
+			legacyDeleteErr:   errLegacyDel,
+			wantErr:           errLegacyDel,
+			wantRegistry:      []string{"192.0.2.10"},
+			wantLegacyDelKey:  registryAddressKey,
+			wantLegacyDelName: testLegacyMAC,
+			wantWriteCalled:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origAdd := addUnicastIP
+			origDel := deleteUnicastIP
+			origRead := readRegistryMulti
+			origWrite := writeRegistryMulti
+			origDelVal := deleteRegistryValue
+			t.Cleanup(func() {
+				addUnicastIP = origAdd
+				deleteUnicastIP = origDel
+				readRegistryMulti = origRead
+				writeRegistryMulti = origWrite
+				deleteRegistryValue = origDelVal
+			})
+
+			var gotAdded, gotDeleted, gotRegistry []string
+			var gotLegacyDelKey, gotLegacyDelName string
+			writeCalled := false
+
+			addUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+				gotAdded = append(gotAdded, ip.String())
+				return nil
+			}
+			deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+				gotDeleted = append(gotDeleted, ip.String())
+				return tc.deleteErr
+			}
+			readRegistryMulti = func(_, name string) ([]string, error) {
+				if name == testMAC && tc.registryAddrs != nil {
+					return tc.registryAddrs, nil
+				}
+				if name == testLegacyMAC && tc.legacyAddrs != nil {
+					return tc.legacyAddrs, nil
+				}
+				return nil, registry.ErrNotExist
+			}
+			deleteRegistryValue = func(key, name string) error {
+				if tc.legacyAddrs != nil {
+					gotLegacyDelKey = key
+					gotLegacyDelName = name
+					return tc.legacyDeleteErr
+				}
+				return registry.ErrNotExist
+			}
+			writeRegistryMulti = func(_, _ string, value []string) error {
+				writeCalled = true
+				gotRegistry = append([]string(nil), value...)
+				return tc.writeErr
+			}
+
+			nicConfig := &nic.Configuration{
+				MacAddr: testMAC,
+				Interface: &ethernet.Interface{
+					NameOp:      func() string { return "eth0" },
+					DeviceIndex: func() int { return 1 },
+					AddrsOp: func() ([]net.Addr, error) {
+						var res []net.Addr
+						for _, addr := range tc.presentAddrs {
+							res = append(res, mocking.TestAddr{Addr: addr, NetworkName: "eth0"})
+						}
+						return res, nil
+					},
+				},
+				ExtraAddresses: &address.ExtraAddresses{
+					ForwardedIPs: address.NewIPAddressMap(tc.wantedForwarded, nil),
+				},
+			}
+
+			err := nicSetup(nicConfig)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("nicSetup() error = %v, want errors.Is(..., %v)", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("nicSetup() returned unexpected error: %v", err)
+			}
+
+			slices.Sort(gotAdded)
+			slices.Sort(gotDeleted)
+			slices.Sort(gotRegistry)
+			if diff := cmp.Diff(tc.wantAdded, gotAdded); diff != "" {
+				t.Errorf("nicSetup() added IPs diff (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantDeleted, gotDeleted); diff != "" {
+				t.Errorf("nicSetup() deleted IPs diff (-want +got):\n%s", diff)
+			}
+			if writeCalled != tc.wantWriteCalled {
+				t.Errorf("nicSetup() writeRegistryMulti called = %t, want %t", writeCalled, tc.wantWriteCalled)
+			}
+			if diff := cmp.Diff(tc.wantRegistry, gotRegistry); diff != "" {
+				t.Errorf("nicSetup() written registry IPs diff (-want +got):\n%s", diff)
+			}
+			if gotLegacyDelKey != tc.wantLegacyDelKey || gotLegacyDelName != tc.wantLegacyDelName {
+				t.Errorf("nicSetup() deleteRegistryValue(%q, %q), want (%q, %q)", gotLegacyDelKey, gotLegacyDelName, tc.wantLegacyDelKey, tc.wantLegacyDelName)
+			}
+		})
+	}
+}
+
+func TestNICSetupSkipsInvalidConfigs(t *testing.T) {
+	validIface := &ethernet.Interface{
+		NameOp:      func() string { return "eth0" },
+		DeviceIndex: func() int { return 1 },
+		AddrsOp: func() ([]net.Addr, error) {
+			t.Errorf("AddrsOp() unexpectedly called for skipped NIC config")
+			return nil, nil
+		},
+	}
+	validExtra := &address.ExtraAddresses{
+		ForwardedIPs: address.NewIPAddressMap([]string{"192.0.2.10/32"}, nil),
+	}
+
+	tests := []struct {
+		name   string
+		config *nic.Configuration
+	}{
+		{
+			name:   "nil_config",
+			config: nil,
+		},
+		{
+			name: "invalid_config",
+			config: &nic.Configuration{
+				MacAddr:        "00:00:5e:00:53:01",
+				Invalid:        true,
+				Interface:      validIface,
+				ExtraAddresses: validExtra,
+			},
+		},
+		{
+			name: "nil_extra_addresses",
+			config: &nic.Configuration{
+				MacAddr:        "00:00:5e:00:53:01",
+				Interface:      validIface,
+				ExtraAddresses: nil,
+			},
+		},
+		{
+			name: "nil_interface",
+			config: &nic.Configuration{
+				MacAddr:        "00:00:5e:00:53:01",
+				Interface:      nil,
+				ExtraAddresses: validExtra,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origAdd := addUnicastIP
+			origDel := deleteUnicastIP
+			origRead := readRegistryMulti
+			origWrite := writeRegistryMulti
+			origDelVal := deleteRegistryValue
+			t.Cleanup(func() {
+				addUnicastIP = origAdd
+				deleteUnicastIP = origDel
+				readRegistryMulti = origRead
+				writeRegistryMulti = origWrite
+				deleteRegistryValue = origDelVal
+			})
+
+			addUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+				t.Errorf("addUnicastIP(%s) unexpectedly called", ip)
+				return nil
+			}
+			deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+				t.Errorf("deleteUnicastIP(%s) unexpectedly called", ip)
+				return nil
+			}
+			readRegistryMulti = func(_, name string) ([]string, error) {
+				t.Errorf("readRegistryMulti(%s) unexpectedly called", name)
+				return nil, registry.ErrNotExist
+			}
+			writeRegistryMulti = func(_, name string, _ []string) error {
+				t.Errorf("writeRegistryMulti(%s) unexpectedly called", name)
+				return nil
+			}
+			deleteRegistryValue = func(_, name string) error {
+				t.Errorf("deleteRegistryValue(%s) unexpectedly called", name)
+				return registry.ErrNotExist
+			}
+
+			if err := nicSetup(tc.config); err != nil {
+				t.Fatalf("nicSetup() returned unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+const testWindowsNICMAC = "00:00:5e:00:53:01"
+
+func newTestVIPNICConfig(presentAddrs map[string]bool, wanted []string) *nic.Configuration {
+	return &nic.Configuration{
+		MacAddr: testWindowsNICMAC,
+		Interface: &ethernet.Interface{
+			NameOp:      func() string { return "eth0" },
+			DeviceIndex: func() int { return 1 },
+			AddrsOp: func() ([]net.Addr, error) {
+				var res []net.Addr
+				for addr := range presentAddrs {
+					res = append(res, mocking.TestAddr{Addr: addr, NetworkName: "eth0"})
+				}
+				return res, nil
+			},
+		},
+		ExtraAddresses: &address.ExtraAddresses{
+			ForwardedIPs: address.NewIPAddressMap(wanted, nil),
+		},
+	}
+}
+
+func setupWindowsNICMocks(t *testing.T) {
+	t.Helper()
+	origAdd := addUnicastIP
+	origDel := deleteUnicastIP
+	origRead := readRegistryMulti
+	origWrite := writeRegistryMulti
+	origDelVal := deleteRegistryValue
+	t.Cleanup(func() {
+		addUnicastIP = origAdd
+		deleteUnicastIP = origDel
+		readRegistryMulti = origRead
+		writeRegistryMulti = origWrite
+		deleteRegistryValue = origDelVal
+	})
+	deleteRegistryValue = func(_, _ string) error {
+		return registry.ErrNotExist
+	}
+}
+
+func TestNICSetupPartialAddFailurePersistsBoundVIPAndRetries(t *testing.T) {
+	setupWindowsNICMocks(t)
+
+	presentAddrs := map[string]bool{"192.0.2.1/24": true}
+	var storedRegistry []string
+	var deletedIPs []string
+	var firstAddedIP string
+	addCalls := 0
+	failOnSecondCall := true
+
+	addUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		addCalls++
+		if failOnSecondCall && addCalls == 2 {
+			return errors.New("transient add failure")
+		}
+		if firstAddedIP == "" {
+			firstAddedIP = ip.String()
+		}
+		presentAddrs[ip.String()+"/32"] = true
+		return nil
+	}
+	deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		deletedIPs = append(deletedIPs, ip.String())
+		delete(presentAddrs, ip.String()+"/32")
+		return nil
+	}
+	readRegistryMulti = func(_, name string) ([]string, error) {
+		if name == testWindowsNICMAC && storedRegistry != nil {
+			return append([]string(nil), storedRegistry...), nil
+		}
+		return nil, registry.ErrNotExist
+	}
+	writeRegistryMulti = func(_, _ string, value []string) error {
+		storedRegistry = append([]string(nil), value...)
+		return nil
+	}
+
+	// Pass 1: Regardless of map iteration order, the 1st add succeeds and the 2nd fails.
+	// Partial registry persistence must immediately record the 1st bound VIP.
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{"192.0.2.10/32", "192.0.2.11/32"})); err == nil {
+		t.Fatalf("nicSetup() pass 1 unexpectedly succeeded, want error")
+	}
+	if firstAddedIP == "" {
+		t.Fatalf("nicSetup() pass 1 firstAddedIP = %q, want non-empty VIP bound before failure", firstAddedIP)
+	}
+	if diff := cmp.Diff([]string{firstAddedIP}, storedRegistry); diff != "" {
+		t.Errorf("stored registry after partial add failure diff (-want +got):\n%s", diff)
+	}
+
+	// Pass 2: Retry adds the remaining VIP and records both in the registry.
+	failOnSecondCall = false
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{"192.0.2.10/32", "192.0.2.11/32"})); err != nil {
+		t.Fatalf("nicSetup() pass 2 failed: %v", err)
+	}
+	slices.Sort(storedRegistry)
+	if diff := cmp.Diff([]string{"192.0.2.10", "192.0.2.11"}, storedRegistry); diff != "" {
+		t.Errorf("stored registry after retry diff (-want +got):\n%s", diff)
+	}
+
+	// Pass 3: Removing firstAddedIP from metadata deletes it from the NIC (no leak).
+	remaining := "192.0.2.11"
+	if firstAddedIP == "192.0.2.11" {
+		remaining = "192.0.2.10"
+	}
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{remaining + "/32"})); err != nil {
+		t.Fatalf("nicSetup() pass 3 failed: %v", err)
+	}
+	if diff := cmp.Diff([]string{firstAddedIP}, deletedIPs); diff != "" {
+		t.Errorf("deleted IPs diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{remaining}, storedRegistry); diff != "" {
+		t.Errorf("stored registry after removal diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestNICSetupPartialAddAndWriteFailureBackfillsBoundVIPOnRetry(t *testing.T) {
+	setupWindowsNICMocks(t)
+
+	presentAddrs := map[string]bool{"192.0.2.1/24": true}
+	var storedRegistry []string
+	var deletedIPs []string
+	var firstAddedIP string
+	addCalls := 0
+	failOnSecondCall := true
+	failWrite := true
+
+	addUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		addCalls++
+		if failOnSecondCall && addCalls == 2 {
+			return errors.New("transient add failure")
+		}
+		if firstAddedIP == "" {
+			firstAddedIP = ip.String()
+		}
+		presentAddrs[ip.String()+"/32"] = true
+		return nil
+	}
+	deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		deletedIPs = append(deletedIPs, ip.String())
+		delete(presentAddrs, ip.String()+"/32")
+		return nil
+	}
+	readRegistryMulti = func(_, name string) ([]string, error) {
+		if name == testWindowsNICMAC && storedRegistry != nil {
+			return append([]string(nil), storedRegistry...), nil
+		}
+		return nil, registry.ErrNotExist
+	}
+	writeRegistryMulti = func(_, _ string, value []string) error {
+		if failWrite {
+			return errors.New("transient registry write failure")
+		}
+		storedRegistry = append([]string(nil), value...)
+		return nil
+	}
+
+	// Pass 1: 1st VIP binds on NIC, 2nd VIP fails, and partial registry write also fails.
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{"192.0.2.10/32", "192.0.2.11/32"})); err == nil {
+		t.Fatalf("nicSetup() pass 1 unexpectedly succeeded, want error")
+	}
+	if storedRegistry != nil {
+		t.Fatalf("nicSetup() pass 1 storedRegistry = %v, want nil when write fails", storedRegistry)
+	}
+
+	// Pass 2: Retry must backfill firstAddedIP (already on NIC) and record both VIPs.
+	failOnSecondCall = false
+	failWrite = false
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{"192.0.2.10/32", "192.0.2.11/32"})); err != nil {
+		t.Fatalf("nicSetup() pass 2 failed: %v", err)
+	}
+	slices.Sort(storedRegistry)
+	if diff := cmp.Diff([]string{"192.0.2.10", "192.0.2.11"}, storedRegistry); diff != "" {
+		t.Errorf("stored registry after backfill retry diff (-want +got):\n%s", diff)
+	}
+
+	// Pass 3: Removing firstAddedIP from metadata deletes it from the NIC (no leak).
+	remaining := "192.0.2.11"
+	if firstAddedIP == "192.0.2.11" {
+		remaining = "192.0.2.10"
+	}
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{remaining + "/32"})); err != nil {
+		t.Fatalf("nicSetup() pass 3 failed: %v", err)
+	}
+	if diff := cmp.Diff([]string{firstAddedIP}, deletedIPs); diff != "" {
+		t.Errorf("deleted IPs diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestNICSetupBackfilledBoundVIPPersistsWhenSubsequentAddFails(t *testing.T) {
+	setupWindowsNICMocks(t)
+
+	// 192.0.2.10 is already bound on the NIC but absent from the registry;
+	// 192.0.2.11 is missing and fails on addUnicastIP.
+	presentAddrs := map[string]bool{"192.0.2.1/24": true, "192.0.2.10/32": true}
+	var storedRegistry []string
+
+	addUnicastIP = func(_ *address.IPAddr, _ uint32) error {
+		return errors.New("transient add failure")
+	}
+	readRegistryMulti = func(_, _ string) ([]string, error) {
+		return nil, registry.ErrNotExist
+	}
+	writeRegistryMulti = func(_, _ string, value []string) error {
+		storedRegistry = append([]string(nil), value...)
+		return nil
+	}
+
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{"192.0.2.10/32", "192.0.2.11/32"})); err == nil {
+		t.Fatalf("nicSetup() unexpectedly succeeded, want error")
+	}
+	if diff := cmp.Diff([]string{"192.0.2.10"}, storedRegistry); diff != "" {
+		t.Errorf("stored registry after backfill + add failure diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestNICSetupPartialDeleteFailurePersistsRemovedVIP(t *testing.T) {
+	setupWindowsNICMocks(t)
+
+	presentAddrs := map[string]bool{
+		"192.0.2.1/24":  true,
+		"192.0.2.10/32": true,
+		"192.0.2.11/32": true,
+	}
+	storedRegistry := []string{"192.0.2.10", "192.0.2.11"}
+	var firstDeletedIP string
+	delCalls := 0
+	failOnSecondDelete := true
+
+	deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		delCalls++
+		if failOnSecondDelete && delCalls == 2 {
+			return errors.New("transient delete failure")
+		}
+		if firstDeletedIP == "" {
+			firstDeletedIP = ip.String()
+		}
+		delete(presentAddrs, ip.String()+"/32")
+		return nil
+	}
+	readRegistryMulti = func(_, name string) ([]string, error) {
+		if name == testWindowsNICMAC {
+			return append([]string(nil), storedRegistry...), nil
+		}
+		return nil, registry.ErrNotExist
+	}
+	writeRegistryMulti = func(_, _ string, value []string) error {
+		storedRegistry = append([]string(nil), value...)
+		return nil
+	}
+
+	// Pass 1: 1st delete succeeds, 2nd delete fails; partial persistence must drop firstDeletedIP.
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, nil)); err == nil {
+		t.Fatalf("nicSetup() pass 1 unexpectedly succeeded, want error")
+	}
+	remaining := "192.0.2.11"
+	if firstDeletedIP == "192.0.2.11" {
+		remaining = "192.0.2.10"
+	}
+	if diff := cmp.Diff([]string{remaining}, storedRegistry); diff != "" {
+		t.Errorf("stored registry after partial delete failure diff (-want +got):\n%s", diff)
+	}
+
+	// Pass 2: Retry removes the remaining VIP and clears the registry.
+	failOnSecondDelete = false
+	if err := nicSetup(newTestVIPNICConfig(presentAddrs, nil)); err != nil {
+		t.Fatalf("nicSetup() pass 2 failed: %v", err)
+	}
+	if len(storedRegistry) != 0 {
+		t.Errorf("stored registry after retry = %v, want empty", storedRegistry)
+	}
+}
+
+func TestNICSetupContinuesPastFailuresAndJoinsErrors(t *testing.T) {
+	setupWindowsNICMocks(t)
+
+	errAdd := errors.New("transient add failure")
+	errWrite := errors.New("transient registry write failure")
+
+	presentAddrs := map[string]bool{
+		"192.0.2.1/24":  true,
+		"192.0.2.20/32": true,
+	}
+	var gotAdded, gotDeleted, gotWritten []string
+	writeCalls := 0
+
+	addUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		if ip.String() == "192.0.2.10" {
+			return errAdd
+		}
+		gotAdded = append(gotAdded, ip.String())
+		presentAddrs[ip.String()+"/32"] = true
+		return nil
+	}
+	deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		gotDeleted = append(gotDeleted, ip.String())
+		delete(presentAddrs, ip.String()+"/32")
+		return nil
+	}
+	readRegistryMulti = func(_, name string) ([]string, error) {
+		if name == testWindowsNICMAC {
+			return []string{"192.0.2.20"}, nil
+		}
+		return nil, registry.ErrNotExist
+	}
+	writeRegistryMulti = func(_, _ string, value []string) error {
+		writeCalls++
+		gotWritten = append([]string(nil), value...)
+		return errWrite
+	}
+
+	err := nicSetup(newTestVIPNICConfig(presentAddrs, []string{"192.0.2.10/32", "192.0.2.11/32"}))
+	if !errors.Is(err, errAdd) || !errors.Is(err, errWrite) {
+		t.Errorf("nicSetup() error = %v, want joined errors (%v, %v)", err, errAdd, errWrite)
+	}
+	if diff := cmp.Diff([]string{"192.0.2.11"}, gotAdded); diff != "" {
+		t.Errorf("nicSetup() added IPs diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"192.0.2.20"}, gotDeleted); diff != "" {
+		t.Errorf("nicSetup() deleted IPs diff (-want +got):\n%s", diff)
+	}
+	if writeCalls != 1 {
+		t.Errorf("nicSetup() writeRegistryMulti calls = %d, want 1", writeCalls)
+	}
+	if diff := cmp.Diff([]string{"192.0.2.11"}, gotWritten); diff != "" {
+		t.Errorf("nicSetup() written registry IPs diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestNICSetupDeletesNon32BoundVIP(t *testing.T) {
+	setupWindowsNICMocks(t)
+
+	var gotDeleted, gotWritten []string
+	deleteUnicastIP = func(ip *address.IPAddr, _ uint32) error {
+		gotDeleted = append(gotDeleted, ip.String())
+		return nil
+	}
+	readRegistryMulti = func(_, name string) ([]string, error) {
+		if name == testWindowsNICMAC {
+			return []string{"192.0.2.10"}, nil
+		}
+		return nil, registry.ErrNotExist
+	}
+	writeRegistryMulti = func(_, _ string, value []string) error {
+		gotWritten = append([]string(nil), value...)
+		return nil
+	}
+
+	nicConfig := &nic.Configuration{
+		MacAddr: testWindowsNICMAC,
+		Interface: &ethernet.Interface{
+			NameOp:      func() string { return "eth0" },
+			DeviceIndex: func() int { return 1 },
+			AddrsOp: func() ([]net.Addr, error) {
+				return []net.Addr{
+					&net.IPNet{IP: net.ParseIP("192.0.2.1"), Mask: net.CIDRMask(24, 32)},
+					&net.IPNet{IP: net.ParseIP("192.0.2.10"), Mask: net.CIDRMask(24, 32)},
+				}, nil
+			},
+		},
+		ExtraAddresses: &address.ExtraAddresses{},
+	}
+
+	if err := nicSetup(nicConfig); err != nil {
+		t.Fatalf("nicSetup() returned unexpected error: %v", err)
+	}
+	if diff := cmp.Diff([]string{"192.0.2.10"}, gotDeleted); diff != "" {
+		t.Errorf("nicSetup() deleted IPs diff (-want +got):\n%s", diff)
+	}
+	if len(gotWritten) != 0 {
+		t.Errorf("nicSetup() written registry IPs = %v, want empty", gotWritten)
+	}
+}
+
+func TestMIBUnicastIPAddressRowLayoutAndSetAddress(t *testing.T) {
+	if got := unsafe.Sizeof(windows.MibUnicastIpAddressRow{}); got != 80 {
+		t.Errorf("unsafe.Sizeof(windows.MibUnicastIpAddressRow{}) = %d, want 80", got)
+	}
+
+	var row windows.MibUnicastIpAddressRow
+	v4 := netip.MustParseAddr("192.0.2.10")
+	if err := setUnicastAddress(&row.Address, v4); err != nil {
+		t.Fatalf("setUnicastAddress(%s) returned unexpected error: %v", v4, err)
+	}
+	gotV4 := (*windows.RawSockaddrInet4)(unsafe.Pointer(&row.Address))
+	if gotV4.Family != windows.AF_INET || gotV4.Addr != v4.As4() {
+		t.Errorf("setUnicastAddress(%s) = (family=%d, addr=%v), want (%d, %v)", v4, gotV4.Family, gotV4.Addr, windows.AF_INET, v4.As4())
+	}
+
+	v6 := netip.MustParseAddr("2001:db8::1")
+	if err := setUnicastAddress(&row.Address, v6); err != nil {
+		t.Fatalf("setUnicastAddress(%s) returned unexpected error: %v", v6, err)
+	}
+	if row.Address.Family != windows.AF_INET6 || row.Address.Addr != v6.As16() {
+		t.Errorf("setUnicastAddress(%s) = (family=%d, addr=%v), want (%d, %v)", v6, row.Address.Family, row.Address.Addr, windows.AF_INET6, v6.As16())
+	}
+
+	if err := setUnicastAddress(&row.Address, netip.Addr{}); !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		t.Errorf("setUnicastAddress(invalid) error = %v, want %v", err, windows.ERROR_INVALID_PARAMETER)
+	}
 }
