@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -332,14 +333,17 @@ func certContextToX509(ctx *windows.CertContext) (*x509.Certificate, error) {
 // https://learn.microsoft.com/en-us/windows-hardware/drivers/install/personal-information-exchange---pfx--files
 func generatePFX(creds []byte) (pfxData []byte, err error) {
 	cert, key := pem.Decode(creds)
+	if cert == nil {
+		return nil, errors.New("failed to decode PEM client certificate")
+	}
 	x509Cert, err := x509.ParseCertificate(cert.Bytes)
 	if err != nil {
-		return []byte{}, fmt.Errorf("failed to parse client certificate: %w", err)
+		return nil, fmt.Errorf("failed to parse client certificate: %w", err)
 	}
 
 	ecpvt, err := parsePvtKey(key)
 	if err != nil {
-		return []byte{}, fmt.Errorf("failed to parse EC PrivateKey from client credentials: %w", err)
+		return nil, fmt.Errorf("failed to parse EC PrivateKey from client credentials: %w", err)
 	}
 
 	return pkcs12.Encode(rand.Reader, ecpvt, x509Cert, nil, "")
