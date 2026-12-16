@@ -1120,7 +1120,7 @@ func TestSetupOpenSSH(t *testing.T) {
 			}
 			cfg.Retrieve().OSLogin.CertAuthentication = test.certAuthEnabled
 
-			err = module.setupOpenSSH(desc)
+			err = module.setupOpenSSH(desc, osinfo.OSInfo{OS: "debian", Version: osinfo.Ver{Major: 12}})
 			if err != nil {
 				t.Fatalf("setupOpenSSH(desc) = %v, want nil", err)
 			}
@@ -1129,6 +1129,781 @@ func TestSetupOpenSSH(t *testing.T) {
 			checkTestFile(t, module.sshdConfigPath, test.expectedLines)
 		})
 	}
+}
+
+func TestSupportsSSHDInclude(t *testing.T) {
+	tests := []struct {
+		name string
+		info osinfo.OSInfo
+		want bool
+	}{
+		{
+			name: "ubuntu-16",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "16.04", Version: osinfo.Ver{Major: 16, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-18",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-14",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "14.04", Version: osinfo.Ver{Major: 14, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-19",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "19.10", Version: osinfo.Ver{Major: 19, Minor: 10, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ubuntu-unknown-version",
+			info: osinfo.OSInfo{OS: "ubuntu"},
+			want: true,
+		},
+		{
+			name: "ubuntu-20",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "20.04", Version: osinfo.Ver{Major: 20, Minor: 4, Length: 2}},
+			want: true,
+		},
+		{
+			name: "ubuntu-22",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "22.04", Version: osinfo.Ver{Major: 22, Minor: 4, Length: 2}},
+			want: true,
+		},
+		{
+			name: "rhel-6",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "6.10", Version: osinfo.Ver{Major: 6, Minor: 10, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-7",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8-minorless",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: true,
+		},
+		{
+			name: "rhel-8.0",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.0", Version: osinfo.Ver{Major: 8, Minor: 0, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.1",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.1", Version: osinfo.Ver{Major: 8, Minor: 1, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.5",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rhel-8.6",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "rhel-9",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "9.4", Version: osinfo.Ver{Major: 9, Minor: 4, Length: 2}},
+			want: true,
+		},
+		{
+			name: "rhel-unknown-version",
+			info: osinfo.OSInfo{OS: "rhel"},
+			want: true,
+		},
+		{
+			name: "centos-7",
+			info: osinfo.OSInfo{OS: "centos", VersionID: "7", Version: osinfo.Ver{Major: 7, Length: 1}},
+			want: false,
+		},
+		{
+			name: "centos-8-minorless",
+			info: osinfo.OSInfo{OS: "centos", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: true,
+		},
+		{
+			name: "centos-8.5",
+			info: osinfo.OSInfo{OS: "centos", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "centos-linux-8",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Linux 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: false,
+		},
+		{
+			name: "centos-linux-8-core",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Linux 8 (Core)", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: false,
+		},
+		{
+			name: "centos-stream-8",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Stream 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			want: true,
+		},
+		{
+			name: "ol-7",
+			info: osinfo.OSInfo{OS: "ol", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ol-8.5",
+			info: osinfo.OSInfo{OS: "ol", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "ol-8.6",
+			info: osinfo.OSInfo{OS: "ol", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "scientific-7",
+			info: osinfo.OSInfo{OS: "scientific", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rocky-8.4",
+			info: osinfo.OSInfo{OS: "rocky", VersionID: "8.4", Version: osinfo.Ver{Major: 8, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "rocky-8.6",
+			info: osinfo.OSInfo{OS: "rocky", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "almalinux-8.3",
+			info: osinfo.OSInfo{OS: "almalinux", VersionID: "8.3", Version: osinfo.Ver{Major: 8, Minor: 3, Length: 2}},
+			want: false,
+		},
+		{
+			name: "almalinux-8.6",
+			info: osinfo.OSInfo{OS: "almalinux", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			want: true,
+		},
+		{
+			name: "sles-11",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "11.4", Version: osinfo.Ver{Major: 11, Minor: 4, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-12",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-sap-12",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-unknown-version",
+			info: osinfo.OSInfo{OS: "sles"},
+			want: true,
+		},
+		{
+			name: "sles-15-ga",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15", Version: osinfo.Ver{Major: 15, Length: 1}},
+			want: false,
+		},
+		{
+			name: "sles-15.2",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-15.3",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15.3", Version: osinfo.Ver{Major: 15, Minor: 3, Length: 2}},
+			want: true,
+		},
+		{
+			name: "sles-sap-15-ga",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "15", Version: osinfo.Ver{Major: 15, Length: 1}},
+			want: false,
+		},
+		{
+			name: "sles-sap-15.2",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "sles-sap-15.3",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "15.3", Version: osinfo.Ver{Major: 15, Minor: 3, Length: 2}},
+			want: true,
+		},
+		{
+			name: "opensuse-13.2",
+			info: osinfo.OSInfo{OS: "opensuse", VersionID: "13.2", Version: osinfo.Ver{Major: 13, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "opensuse-leap-42.3",
+			info: osinfo.OSInfo{OS: "opensuse", VersionID: "42.3", Version: osinfo.Ver{Major: 42, Minor: 3, Length: 2}},
+			want: false,
+		},
+		{
+			name: "opensuse-unknown-version",
+			info: osinfo.OSInfo{OS: "opensuse"},
+			want: true,
+		},
+		{
+			name: "opensuse-leap-15.2",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			want: false,
+		},
+		{
+			name: "opensuse-leap-15.3",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "15.3", Version: osinfo.Ver{Major: 15, Minor: 3, Length: 2}},
+			want: true,
+		},
+		{
+			name: "opensuse-leap-16",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "16.0", Version: osinfo.Ver{Major: 16, Minor: 0, Length: 2}},
+			want: true,
+		},
+		{
+			name: "opensuse-leap-unknown-version",
+			info: osinfo.OSInfo{OS: "opensuse-leap"},
+			want: true,
+		},
+		{
+			name: "sles-16",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "16.0", Version: osinfo.Ver{Major: 16, Minor: 0, Length: 2}},
+			want: true,
+		},
+		{
+			name: "sle-micro-5",
+			info: osinfo.OSInfo{OS: "sle-micro", VersionID: "5.5", Version: osinfo.Ver{Major: 5, Minor: 5, Length: 2}},
+			want: true,
+		},
+		{
+			name: "debian-9",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "9", Version: osinfo.Ver{Major: 9, Length: 1}},
+			want: false,
+		},
+		{
+			name: "debian-10",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "10", Version: osinfo.Ver{Major: 10, Length: 1}},
+			want: false,
+		},
+		{
+			name: "debian-11",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "11", Version: osinfo.Ver{Major: 11, Length: 1}},
+			want: true,
+		},
+		{
+			name: "debian-unknown-version",
+			info: osinfo.OSInfo{OS: "debian"},
+			want: true,
+		},
+		{
+			name: "debian-12",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "12", Version: osinfo.Ver{Major: 12, Length: 1}},
+			want: true,
+		},
+		{
+			name: "empty-osinfo",
+			info: osinfo.OSInfo{},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supportsSSHDInclude(tc.info); got != tc.want {
+				t.Errorf("supportsSSHDInclude(%+v) = %t, want %t", tc.info, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOSVersionString(t *testing.T) {
+	tests := []struct {
+		name string
+		info osinfo.OSInfo
+		want string
+	}{
+		{
+			name: "prefers-version-id-with-zero-padding",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			want: "18.04",
+		},
+		{
+			name: "falls-back-to-version-string",
+			info: osinfo.OSInfo{OS: "ubuntu", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			want: "18.4",
+		},
+		{
+			name: "falls-back-to-major-only-version-string",
+			info: osinfo.OSInfo{OS: "debian", Version: osinfo.Ver{Major: 10, Length: 1}},
+			want: "10",
+		},
+		{
+			name: "empty-osinfo",
+			info: osinfo.OSInfo{},
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := osVersionString(tc.info); got != tc.want {
+				t.Errorf("osVersionString(%+v) = %q, want %q", tc.info, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSetupOpenSSHInclude(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+
+	tests := []struct {
+		name              string
+		info              osinfo.OSInfo
+		mdsJSON           string
+		initialSSHDConfig string
+		wantExtraLines    []string
+		wantBlockCount    int
+	}{
+		{
+			name: "debian-10-no-2fa",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "10", Version: osinfo.Ver{Major: 10, Length: 1}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "debian-11",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "11", Version: osinfo.Ver{Major: 11, Length: 1}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantExtraLines: []string{
+				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "ubuntu-16.04-no-2fa",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "16.04", Version: osinfo.Ver{Major: 16, Minor: 4, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "ubuntu-18.04-no-2fa",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "ubuntu-18.04-with-2fa",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true",
+						"enable-oslogin-2fa": "true"
+					}
+				}
+			}`,
+			initialSSHDConfig: "Port 22\n",
+			wantExtraLines: []string{
+				"AuthenticationMethods publickey,keyboard-interactive",
+				"ChallengeResponseAuthentication yes",
+				"Port 22",
+				"Match User sa_*",
+				"AuthenticationMethods publickey",
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "ubuntu-20.04",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "20.04", Version: osinfo.Ver{Major: 20, Minor: 4, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantExtraLines: []string{
+				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "rhel-7-no-2fa",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "7.9", Version: osinfo.Ver{Major: 7, Minor: 9, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "rhel-8.5-no-2fa",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.5", Version: osinfo.Ver{Major: 8, Minor: 5, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "rhel-8.6",
+			info: osinfo.OSInfo{OS: "rhel", VersionID: "8.6", Version: osinfo.Ver{Major: 8, Minor: 6, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantExtraLines: []string{
+				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "centos-linux-8-no-2fa",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Linux 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "centos-stream-8",
+			info: osinfo.OSInfo{OS: "centos", PrettyName: "CentOS Stream 8", VersionID: "8", Version: osinfo.Ver{Major: 8, Length: 1}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantExtraLines: []string{
+				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "sles-12-no-2fa",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "sles-sap-12-with-2fa",
+			info: osinfo.OSInfo{OS: "sles_sap", VersionID: "12.5", Version: osinfo.Ver{Major: 12, Minor: 5, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true",
+						"enable-oslogin-2fa": "true"
+					}
+				}
+			}`,
+			initialSSHDConfig: "Port 22\n",
+			wantExtraLines: []string{
+				"AuthenticationMethods publickey,keyboard-interactive",
+				"ChallengeResponseAuthentication yes",
+				"Port 22",
+				"Match User sa_*",
+				"AuthenticationMethods publickey",
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "ubuntu-18.04-strips-stale-include",
+			info: osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			initialSSHDConfig: strings.Join([]string{
+				"Port 22",
+				osloginConfigOpts.Delimiters.Start,
+				"Include " + googleUsersIncludeGlob,
+				osloginConfigOpts.Delimiters.End,
+			}, "\n") + "\n",
+			wantExtraLines: []string{
+				"Port 22",
+			},
+			wantBlockCount: 1,
+		},
+		{
+			name: "sles-15.2-no-2fa",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "opensuse-leap-42.3-no-2fa",
+			info: osinfo.OSInfo{OS: "opensuse", VersionID: "42.3", Version: osinfo.Ver{Major: 42, Minor: 3, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "opensuse-leap-15.2-no-2fa",
+			info: osinfo.OSInfo{OS: "opensuse-leap", VersionID: "15.2", Version: osinfo.Ver{Major: 15, Minor: 2, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantBlockCount: 1,
+		},
+		{
+			name: "sles-15.5",
+			info: osinfo.OSInfo{OS: "sles", VersionID: "15.5", Version: osinfo.Ver{Major: 15, Minor: 5, Length: 2}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			wantExtraLines: []string{
+				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			module := createTestModule(t)
+			createTestFiles(t, module, osloginTestFileOpts{testSSHD: true})
+			if err := os.WriteFile(module.sshdConfigPath, []byte(tc.initialSSHDConfig), osloginConfigMode); err != nil {
+				t.Fatalf("os.WriteFile(%q) for case %q failed: %v", module.sshdConfigPath, tc.name, err)
+			}
+
+			desc, err := metadata.UnmarshalDescriptor(tc.mdsJSON)
+			if err != nil {
+				t.Fatalf("metadata.UnmarshalDescriptor(%q) = %v, want nil", tc.mdsJSON, err)
+			}
+
+			if err := module.setupOpenSSH(desc, tc.info); err != nil {
+				t.Fatalf("module.setupOpenSSH(%q, %+v) = %v, want nil", tc.name, tc.info, err)
+			}
+
+			wantLines := append([]string{
+				"TrustedUserCAKeys /etc/ssh/oslogin_trustedca.pub",
+				"AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k",
+				"AuthorizedPrincipalsCommandUser root",
+				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandPaths[0]),
+				"AuthorizedKeysCommandUser root",
+			}, tc.wantExtraLines...)
+
+			checkTestFile(t, module.sshdConfigPath, wantLines)
+
+			raw, err := os.ReadFile(module.sshdConfigPath)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) for case %q failed: %v", module.sshdConfigPath, tc.name, err)
+			}
+			if got := strings.Count(string(raw), osloginConfigOpts.Delimiters.Start); got != tc.wantBlockCount {
+				t.Errorf("setupOpenSSH(%q, %+v): strings.Count(sshd_config, %q) = %d, want %d", tc.name, tc.info, osloginConfigOpts.Delimiters.Start, got, tc.wantBlockCount)
+			}
+		})
+	}
+}
+
+func TestOSLoginSetupUnsupportedInclude(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+
+	module := createTestModule(t)
+	osinfoRead = func() osinfo.OSInfo {
+		return osinfo.OSInfo{OS: "ubuntu", VersionID: "18.04", Version: osinfo.Ver{Major: 18, Minor: 4, Length: 2}}
+	}
+
+	createTestFiles(t, module, osloginTestFileOpts{
+		testSSHD:     true,
+		testNSSwitch: true,
+		testPAM:      true,
+		testGroup:    true,
+	})
+	if err := os.WriteFile(module.sshdConfigPath, []byte("Port 22\n"), osloginConfigMode); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", module.sshdConfigPath, err)
+	}
+	_ = setupTestRunner(t, false)
+
+	enabledMDSJSON := `
+	{
+		"instance": {
+			"attributes": {
+				"enable-oslogin": "true"
+			}
+		}
+	}`
+	enabledDesc, err := metadata.UnmarshalDescriptor(enabledMDSJSON)
+	if err != nil {
+		t.Fatalf("metadata.UnmarshalDescriptor(%q) = %v, want nil", enabledMDSJSON, err)
+	}
+
+	ctx := t.Context()
+	gotEnable, noopEnable, err := module.osloginSetup(ctx, enabledDesc)
+	if err != nil {
+		t.Fatalf("osloginSetup(ctx, enable) = %v, want nil", err)
+	}
+	if noopEnable {
+		t.Errorf("osloginSetup(ctx, enable) noop = true, want false")
+	}
+	if !gotEnable {
+		t.Errorf("osloginSetup(ctx, enable) shouldContinue = false, want true")
+	}
+	if !module.enabled.Load() {
+		t.Errorf("module.enabled.Load() = false after enable, want true")
+	}
+
+	// Verify Include is omitted while existing directives remain intact.
+	checkTestFile(t, module.sshdConfigPath, []string{
+		"TrustedUserCAKeys /etc/ssh/oslogin_trustedca.pub",
+		"AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k",
+		"AuthorizedPrincipalsCommandUser root",
+		fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandPaths[0]),
+		"AuthorizedKeysCommandUser root",
+		"Port 22",
+	})
+	rawEnabled, err := os.ReadFile(module.sshdConfigPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", module.sshdConfigPath, err)
+	}
+	if count := strings.Count(string(rawEnabled), osloginConfigOpts.Delimiters.Start); count != 1 {
+		t.Errorf("strings.Count(sshd_config, %q) = %d, want 1", osloginConfigOpts.Delimiters.Start, count)
+	}
+
+	// Verify google-users.d and google-sudoers.d directories are still created.
+	for _, dir := range module.osloginDirs {
+		if !file.Exists(dir, file.TypeDir) {
+			t.Errorf("osloginSetup(ctx, enable) did not create dir %q", dir)
+		}
+	}
+
+	disabledMDSJSON := `
+	{
+		"instance": {
+			"attributes": {
+				"enable-oslogin": "false"
+			}
+		}
+	}`
+	disabledDesc, err := metadata.UnmarshalDescriptor(disabledMDSJSON)
+	if err != nil {
+		t.Fatalf("metadata.UnmarshalDescriptor(%q) = %v, want nil", disabledMDSJSON, err)
+	}
+
+	gotDisable, noopDisable, err := module.osloginSetup(ctx, disabledDesc)
+	if err != nil {
+		t.Fatalf("osloginSetup(ctx, disable) = %v, want nil", err)
+	}
+	if noopDisable {
+		t.Errorf("osloginSetup(ctx, disable) noop = true, want false")
+	}
+	if !gotDisable {
+		t.Errorf("osloginSetup(ctx, disable) shouldContinue = false, want true")
+	}
+	if module.enabled.Load() {
+		t.Errorf("module.enabled.Load() = true after disable, want false")
+	}
+
+	// Verify disableOSLogin rolls back sshd_config and companion configs cleanly.
+	checkTestFile(t, module.sshdConfigPath, []string{"Port 22"})
+	rawDisabled, err := os.ReadFile(module.sshdConfigPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) after disable failed: %v", module.sshdConfigPath, err)
+	}
+	if count := strings.Count(string(rawDisabled), osloginConfigOpts.Delimiters.Start); count != 0 {
+		t.Errorf("strings.Count(sshd_config, %q) after disable = %d, want 0", osloginConfigOpts.Delimiters.Start, count)
+	}
+	checkTestFile(t, module.nsswitchConfigPath, []string{
+		"passwd: files",
+		"group: files",
+	})
+	checkTestFile(t, module.pamConfigPath, []string{})
+	checkTestFile(t, module.groupConfigPath, []string{})
 }
 
 func TestSetupNSSwitch(t *testing.T) {
@@ -1763,6 +2538,15 @@ type osloginTestFileOpts struct {
 }
 
 func createTestModule(t *testing.T) *osloginModule {
+	t.Helper()
+	oldOSInfoRead := osinfoRead
+	osinfoRead = func() osinfo.OSInfo {
+		return osinfo.OSInfo{OS: "debian", VersionID: "12", Version: osinfo.Ver{Major: 12, Length: 1}}
+	}
+	t.Cleanup(func() {
+		osinfoRead = oldOSInfoRead
+	})
+
 	temp := t.TempDir()
 	return &osloginModule{
 		sshdConfigPath:               filepath.Join(temp, "sshd_config"),
