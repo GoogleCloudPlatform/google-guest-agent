@@ -21,12 +21,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"syscall"
 	"unsafe"
 
 	"github.com/GoogleCloudPlatform/galog"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/address"
-	"github.com/GoogleCloudPlatform/google-guest-agent/internal/network/route"
 	"golang.org/x/sys/windows"
 )
 
@@ -47,23 +47,23 @@ var (
 	procInitializeUnicastIPAddressEntry = modiphlpapi.NewProc("InitializeUnicastIpAddressEntry")
 )
 
-// mibUnicastIPAddressRow structure stores information about a unicast IP address.
-// https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_unicastipaddress_row
-type mibUnicastIPAddressRow struct {
-	Address            route.RawSockaddrInet
-	InterfaceLuid      netLUID
-	InterfaceIndex     uint32
-	PrefixOrigin       uint32
-	SuffixOrigin       uint32
-	ValidLifetime      uint32
-	PreferredLifetime  uint32
-	OnLinkPrefixLength uint8
-	SkipAsSource       bool
+// setUnicastAddress writes addr into dst, representing the Win32 SOCKADDR_INET
+// union embedded in windows.MibUnicastIpAddressRow.
+func setUnicastAddress(dst *windows.RawSockaddrInet6, addr netip.Addr) error {
+	*dst = windows.RawSockaddrInet6{}
+	if addr.Is4() {
+		dst4 := (*windows.RawSockaddrInet4)(unsafe.Pointer(dst))
+		dst4.Family = windows.AF_INET
+		dst4.Addr = addr.As4()
+		return nil
+	}
+	if addr.Is6() {
+		dst.Family = windows.AF_INET6
+		dst.Addr = addr.As16()
+		return nil
+	}
+	return windows.ERROR_INVALID_PARAMETER
 }
-
-// netLUID represents the locally unique identifier (LUID) for a network interface.
-// https://learn.microsoft.com/en-us/windows/win32/api/ifdef/ns-ifdef-net_luid_lh
-type netLUID uint64
 
 // addUnicastIPAddress adds a unicast IP address of the NIC with the given
 // index.
@@ -112,18 +112,18 @@ func addIPAddress(ip *address.IPAddr, mask net.IPMask, index uint32) error {
 // createUnicastIPAddressEntry creates a unicast IP address of the NIC with the
 // given index.
 func createUnicastIPAddressEntry(ip *address.IPAddr, prefix uint8, index uint32) error {
-	ipRow := new(mibUnicastIPAddressRow)
+	ipRow := new(windows.MibUnicastIpAddressRow)
 	// No return value.
 	procInitializeUnicastIPAddressEntry.Call(uintptr(unsafe.Pointer(ipRow)))
 
 	ipRow.InterfaceIndex = index
 	ipRow.OnLinkPrefixLength = prefix
 	// https://blogs.technet.microsoft.com/rmilne/2012/02/08/fine-grained-control-when-registering-multiple-ip-addresses-on-a-network-card/
-	ipRow.SkipAsSource = true
+	ipRow.SkipAsSource = 1
 
-	addr := route.RawSockaddrInet{}
-	addr.SetAddr(ip.NetAddr())
-	ipRow.Address = addr
+	if err := setUnicastAddress(&ipRow.Address, ip.NetAddr()); err != nil {
+		return fmt.Errorf("encoding unicast IP address %s: %w", ip, err)
+	}
 
 	galog.V(2).Debugf("Creating unicast IP address entry: %+v", ipRow)
 
@@ -163,14 +163,14 @@ func deleteUnicastIPAddress(ip *address.IPAddr, index uint32) error {
 // deleteUnicastIPAddressEntry deletes a unicast IP address of the NIC with the
 // given index.
 func deleteUnicastIPAddressEntry(ip *address.IPAddr, prefix uint8, index uint32) error {
-	ipRow := new(mibUnicastIPAddressRow)
+	ipRow := new(windows.MibUnicastIpAddressRow)
 
 	ipRow.InterfaceIndex = index
 	ipRow.OnLinkPrefixLength = prefix
 
-	addr := route.RawSockaddrInet{}
-	addr.SetAddr(ip.NetAddr())
-	ipRow.Address = addr
+	if err := setUnicastAddress(&ipRow.Address, ip.NetAddr()); err != nil {
+		return fmt.Errorf("encoding unicast IP address %s: %w", ip, err)
+	}
 
 	galog.V(2).Debugf("Deleting unicast IP address entry: %+v", ipRow)
 

@@ -17,7 +17,11 @@
 package reg
 
 import (
+	"errors"
+	"slices"
 	"testing"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 func TestReadWriteString(t *testing.T) {
@@ -86,5 +90,40 @@ func TestReadWriteMultiString(t *testing.T) {
 				t.Fatalf("ReadMultiString(%q, \"testName\") = %v, want %v", tc.key, val, want)
 			}
 		})
+	}
+}
+
+func TestDeleteValue(t *testing.T) {
+	const key = GCEKeyBase + `\DeleteValueTest`
+	t.Cleanup(func() {
+		_ = DeleteValue(key, "removeMe")
+		_ = DeleteValue(key, "keepMe")
+		_ = Delete(key)
+	})
+
+	if err := DeleteValue(GCEKeyBase+`\DeleteValueTestMissingKey`, "missing"); !errors.Is(err, registry.ErrNotExist) {
+		t.Errorf("DeleteValue(missing key) error = %v, want %v", err, registry.ErrNotExist)
+	}
+
+	if err := WriteMultiString(key, "removeMe", []string{"192.0.2.10"}); err != nil {
+		t.Fatalf("WriteMultiString(%q, \"removeMe\") failed: %v", key, err)
+	}
+	if err := WriteMultiString(key, "keepMe", []string{"192.0.2.11"}); err != nil {
+		t.Fatalf("WriteMultiString(%q, \"keepMe\") failed: %v", key, err)
+	}
+
+	if err := DeleteValue(key, "removeMe"); err != nil {
+		t.Fatalf("DeleteValue(%q, \"removeMe\") failed: %v", key, err)
+	}
+
+	if _, err := ReadMultiString(key, "removeMe"); !errors.Is(err, registry.ErrNotExist) {
+		t.Errorf("ReadMultiString(%q, \"removeMe\") error = %v, want %v", key, err, registry.ErrNotExist)
+	}
+	wantKeep := []string{"192.0.2.11"}
+	if val, err := ReadMultiString(key, "keepMe"); err != nil || !slices.Equal(val, wantKeep) {
+		t.Errorf("ReadMultiString(%q, \"keepMe\") = (%v, %v), want (%v, nil)", key, val, err, wantKeep)
+	}
+	if err := DeleteValue(key, "removeMe"); !errors.Is(err, registry.ErrNotExist) {
+		t.Errorf("DeleteValue(%q, \"removeMe\") second call error = %v, want %v", key, err, registry.ErrNotExist)
 	}
 }
