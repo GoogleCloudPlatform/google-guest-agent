@@ -20,6 +20,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -41,4 +42,36 @@ func (j *RefresherJob) generateTmpDirNames(opts outputOpts, now string) (string,
 	contentDir := fmt.Sprintf("%s-%s", opts.contentDirPrefix, validFilename)
 	tempSymlink := fmt.Sprintf("%s-%s", opts.tempSymlinkPrefix, validFilename)
 	return contentDir, tempSymlink
+}
+
+func asciiToLower(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
+// samePath reports whether two paths refer to the same location after cleaning.
+func samePath(a, b string) bool {
+	return asciiToLower(filepath.Clean(a)) == asciiToLower(filepath.Clean(b))
+}
+
+// isValidContentDir checks if target is a valid content directory matching prefix.
+func isValidContentDir(target, prefix string) bool {
+	if target == "" || prefix == "" {
+		return false
+	}
+	cleanTarget := asciiToLower(filepath.Clean(target))
+	cleanPrefix := asciiToLower(filepath.Clean(prefix))
+	expectedPrefix := cleanPrefix + "-"
+	targetDir := filepath.Dir(cleanTarget)
+	prefixDir := filepath.Dir(cleanPrefix)
+
+	suffix, ok := strings.CutPrefix(cleanTarget, expectedPrefix)
+	return targetDir == prefixDir && ok && len(suffix) > 0
 }

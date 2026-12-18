@@ -1429,3 +1429,196 @@ func TestWatchIdentity(t *testing.T) {
 		})
 	}
 }
+
+// TestRefreshCredsOldTargetOutsideContentDirPrefix tests that refreshCreds does not
+// remove old symlink targets that are outside the contentDirPrefix (e.g. attacker junctions).
+func TestRefreshCredsOldTargetOutsideContentDirPrefix(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load() failed unexpectedly with error: %v", err)
+	}
+
+	spiffe := "spiffe://12345.global.67890.workload.id.goog.0/ns/NAMESPACE_ID/sa/MANAGED_IDENTITY_ID"
+	domain1 := "12345.global.67890.workload.id.goog.0"
+	pem1 := "-----BEGIN CERTIFICATE-----datahere-----END CERTIFICATE-----"
+	domain2 := "PEER_SPIFFE_TRUST_DOMAIN_2_IGNORE"
+	pem2 := "-----BEGIN CERTIFICATE-----datahere-----END CERTIFICATE-----"
+	certPem := "-----BEGIN CERTIFICATE-----datahere-----END CERTIFICATE-----"
+	pvtPem := "-----BEGIN PRIVATE KEY-----datahere-----END PRIVATE KEY-----"
+
+	contentPrefix := filepath.Join(tmp, "workload-spiffe-contents")
+	tmpSymlinkPrefix := filepath.Join(tmp, "workload-spiffe-symlink")
+	link := filepath.Join(tmp, "workload-spiffe-credentials")
+	out := outputOpts{contentPrefix, tmpSymlinkPrefix, link}
+
+	mdsClient := &mdsTestClient{
+		spiffe:  spiffe,
+		certPem: certPem,
+		pvtPem:  pvtPem,
+		domain1: domain1,
+		pem1:    pem1,
+		domain2: domain2,
+		pem2:    pem2,
+		enabled: "true",
+	}
+	j := &RefresherJob{mdsClient: mdsClient}
+
+	// Create an external victim directory that should never be deleted.
+	victimDir := filepath.Join(tmp, "system-config")
+	if err := os.MkdirAll(victimDir, 0755); err != nil {
+		t.Fatalf("failed to create victim dir: %v", err)
+	}
+	victimFile := filepath.Join(victimDir, "config.ini")
+	if err := os.WriteFile(victimFile, []byte("important_system_data"), 0644); err != nil {
+		t.Fatalf("failed to write victim file: %v", err)
+	}
+
+	// Point symlink to victimDir before refresh (simulating attacker junction / pre-created symlink).
+	if err := os.Symlink(victimDir, link); err != nil {
+		t.Fatalf("failed to create symlink pointing to victim dir: %v", err)
+	}
+
+	if err := j.refreshCreds(ctx, out, "1"); err != nil {
+		t.Fatalf("refreshCreds(ctx, %+v) failed unexpectedly with error: %v", out, err)
+	}
+
+	// Verify victimDir and victimFile still exist and were not deleted.
+	if _, err := os.Stat(victimDir); os.IsNotExist(err) {
+		t.Errorf("os.Stat(%q) = _, %v, want nil (victimDir should still exist after refreshCreds)", victimDir, err)
+	}
+	if _, err := os.Stat(victimFile); os.IsNotExist(err) {
+		t.Errorf("os.Stat(%q) = _, %v, want nil (victimFile should still exist after refreshCreds)", victimFile, err)
+	}
+
+	// Verify that the symlink was rotated to point to the legitimate content dir.
+	gotTarget, err := os.Readlink(link)
+	if err != nil {
+		t.Fatalf("os.Readlink(%q) failed: %v", link, err)
+	}
+	wantTarget := fmt.Sprintf("%s-1", contentPrefix)
+	if gotTarget != wantTarget {
+		t.Errorf("os.Readlink(%q) = %q, want %q", link, gotTarget, wantTarget)
+	}
+}
+
+func TestIsValidContentDir(t *testing.T) {
+	base := filepath.Join(string(filepath.Separator), "run", "secrets")
+	prefix := filepath.Join(base, "workload-spiffe-contents")
+
+	tests := []struct {
+		name   string
+		target string
+		prefix string
+		want   bool
+	}{
+		{
+			name:   "valid_content_dir",
+			target: prefix + "-2026-11-18",
+			prefix: prefix,
+			want:   true,
+		},
+		{
+			name:   "empty_target",
+			target: "",
+			prefix: prefix,
+			want:   false,
+		},
+		{
+			name:   "empty_prefix",
+			target: prefix + "-1",
+			prefix: "",
+			want:   false,
+		},
+		{
+			name:   "prefix_without_suffix",
+			target: prefix,
+			prefix: prefix,
+			want:   false,
+		},
+		{
+			name:   "prefix_with_dash_only",
+			target: prefix + "-",
+			prefix: prefix,
+			want:   false,
+		},
+		{
+			name:   "different_directory_outside_prefix_parent",
+			target: filepath.Join(string(filepath.Separator), "etc", "shadow"),
+			prefix: prefix,
+			want:   false,
+		},
+		{
+			name:   "different_file_in_same_directory",
+			target: filepath.Join(base, "other-file"),
+			prefix: prefix,
+			want:   false,
+		},
+		{
+			name:   "nested_subdirectory_under_valid_prefix",
+			target: filepath.Join(prefix+"-1", "nested"),
+			prefix: prefix,
+			want:   false,
+		},
+		{
+			name:   "path_traversal_escaping_parent_dir",
+			target: filepath.Join(prefix+"-1", "..", "..", "etc"),
+			prefix: prefix,
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isValidContentDir(tc.target, tc.prefix)
+			if got != tc.want {
+				t.Errorf("isValidContentDir(%q, %q) = %v, want %v", tc.target, tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefreshCredsSameTargetNonCanonicalNotDeleted(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load() failed unexpectedly with error: %v", err)
+	}
+
+	contentPrefix := filepath.Join(tmp, "workload-spiffe-contents")
+	tmpSymlinkPrefix := filepath.Join(tmp, "workload-spiffe-symlink")
+	link := filepath.Join(tmp, "workload-spiffe-credentials")
+	out := outputOpts{contentPrefix, tmpSymlinkPrefix, link}
+
+	j := &RefresherJob{
+		mdsClient: &mdsTestClient{
+			spiffe:  "spiffe://12345.global.67890.workload.id.goog.0/ns/NAMESPACE_ID/sa/MANAGED_IDENTITY_ID",
+			certPem: "-----BEGIN CERTIFICATE-----datahere-----END CERTIFICATE-----",
+			pvtPem:  "-----BEGIN PRIVATE KEY-----datahere-----END PRIVATE KEY-----",
+			domain1: "12345.global.67890.workload.id.goog.0",
+			pem1:    "-----BEGIN CERTIFICATE-----datahere-----END CERTIFICATE-----",
+			domain2: "PEER_SPIFFE_TRUST_DOMAIN_2_IGNORE",
+			pem2:    "-----BEGIN CERTIFICATE-----datahere-----END CERTIFICATE-----",
+			enabled: "true",
+		},
+	}
+
+	// Pre-create a symlink pointing to the same target with a non-canonical suffix.
+	activeDir := fmt.Sprintf("%s-1", contentPrefix)
+	if err := os.MkdirAll(activeDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", activeDir, err)
+	}
+	if err := os.Symlink(activeDir+string(filepath.Separator)+".", link); err != nil {
+		t.Fatalf("os.Symlink(%q, %q) failed: %v", activeDir, link, err)
+	}
+
+	if err := j.refreshCreds(ctx, out, "1"); err != nil {
+		t.Fatalf("refreshCreds(ctx, %+v) failed unexpectedly with error: %v", out, err)
+	}
+
+	if _, err := os.Stat(activeDir); err != nil {
+		t.Errorf("os.Stat(%q) = _, %v, want nil (activeDir should not be deleted)", activeDir, err)
+	}
+}

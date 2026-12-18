@@ -368,10 +368,22 @@ func (j *RefresherJob) refreshCreds(ctx context.Context, opts outputOpts, now st
 	if err != nil {
 		return fmt.Errorf("error reading new symlink: %w, unable to remove old symlink target", err)
 	}
-	if oldTarget != newTarget {
-		galog.Infof("Removing old content dir %s", oldTarget)
-		if err := os.RemoveAll(oldTarget); err != nil {
-			return fmt.Errorf("failed to remove old symlink target: %w", err)
+	if oldTarget != "" && !samePath(oldTarget, newTarget) && opts.contentDirPrefix != "" {
+		cleanOld := filepath.Clean(oldTarget)
+		prefixDir := filepath.Dir(filepath.Clean(opts.contentDirPrefix))
+
+		if isValidContentDir(cleanOld, opts.contentDirPrefix) {
+			galog.Infof("Removing old content dir %s", cleanOld)
+			root, err := os.OpenRoot(prefixDir)
+			if err != nil {
+				return fmt.Errorf("failed to open content parent dir: %w", err)
+			}
+			defer root.Close()
+			if err := root.RemoveAll(filepath.Base(cleanOld)); err != nil {
+				return fmt.Errorf("failed to remove old symlink target: %w", err)
+			}
+		} else {
+			galog.Warnf("Skipping removal of old symlink target %q: not a valid content directory under %q", oldTarget, prefixDir)
 		}
 	}
 

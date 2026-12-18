@@ -18,7 +18,11 @@ limitations under the License.
 
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+)
 
 const (
 	// contentDirPrefix is used as prefix to create certificate directories on
@@ -36,4 +40,23 @@ func (j *RefresherJob) generateTmpDirNames(opts outputOpts, now string) (string,
 	contentDir := fmt.Sprintf("%s-%s", opts.contentDirPrefix, now)
 	tempSymlink := fmt.Sprintf("%s-%s", opts.tempSymlinkPrefix, now)
 	return contentDir, tempSymlink
+}
+
+// samePath reports whether two paths refer to the same location after cleaning.
+func samePath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// isValidContentDir checks if target is a valid content directory matching prefix.
+func isValidContentDir(target, prefix string) bool {
+	if target == "" || prefix == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(target)
+	cleanPrefix := filepath.Clean(prefix)
+	expectedPrefix := cleanPrefix + "-"
+	targetDir := filepath.Dir(cleanTarget)
+	prefixDir := filepath.Dir(cleanPrefix)
+
+	return targetDir == prefixDir && strings.HasPrefix(cleanTarget, expectedPrefix) && len(cleanTarget) > len(expectedPrefix)
 }
