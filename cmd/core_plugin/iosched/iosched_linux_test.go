@@ -18,8 +18,10 @@ package iosched
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -102,5 +104,90 @@ func TestIOSchedSuccess(t *testing.T) {
 
 	if err := moduleSetup(context.Background(), nil); err != nil {
 		t.Fatalf("Failed to setup module: %v", err)
+	}
+}
+
+func prepareMQScheduler(t *testing.T, blockPath, devName, content string) string {
+	t.Helper()
+	queueDir := filepath.Join(blockPath, devName, "queue")
+	if err := os.MkdirAll(queueDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", queueDir, err)
+	}
+	mqDir := filepath.Join(blockPath, devName, "mq")
+	if err := os.MkdirAll(mqDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", mqDir, err)
+	}
+	schedPath := filepath.Join(queueDir, "scheduler")
+	if err := os.WriteFile(schedPath, []byte(content), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", schedPath, err)
+	}
+	return schedPath
+}
+
+func TestIOSchedSkipsReadOnlyDevice(t *testing.T) {
+	tmpDir := t.TempDir()
+	oldSysBlockPath := sysBlockPath
+	oldOpenFile := openFile
+	sysBlockPath = filepath.Join(tmpDir, "sys", "block")
+	t.Cleanup(func() {
+		sysBlockPath = oldSysBlockPath
+		openFile = oldOpenFile
+	})
+
+	loopSchedPath := prepareMQScheduler(t, sysBlockPath, "loop1", "mq-deadline")
+	sdaSchedPath := prepareMQScheduler(t, sysBlockPath, "sda", "mq-deadline")
+
+	var sawReadOnly bool
+	openFile = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		if name == loopSchedPath {
+			sawReadOnly = true
+			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EROFS}
+		}
+		return os.OpenFile(name, flag, perm)
+	}
+
+	if err := moduleSetup(t.Context(), nil); err != nil {
+		t.Fatalf("moduleSetup(ctx, nil) = %v, want nil", err)
+	}
+	if !sawReadOnly {
+		t.Errorf("openFile called for %q = false, want true", loopSchedPath)
+	}
+
+	gotSDA, err := os.ReadFile(sdaSchedPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", sdaSchedPath, err)
+	}
+	if string(gotSDA) != "none" {
+		t.Errorf("scheduler file %q content = %q, want %q", sdaSchedPath, string(gotSDA), "none")
+	}
+
+	gotLoop, err := os.ReadFile(loopSchedPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", loopSchedPath, err)
+	}
+	if string(gotLoop) != "mq-deadline" {
+		t.Errorf("scheduler file %q content = %q, want %q", loopSchedPath, string(gotLoop), "mq-deadline")
+	}
+}
+
+func TestIOSchedOpenError(t *testing.T) {
+	tmpDir := t.TempDir()
+	oldSysBlockPath := sysBlockPath
+	oldOpenFile := openFile
+	sysBlockPath = filepath.Join(tmpDir, "sys", "block")
+	t.Cleanup(func() {
+		sysBlockPath = oldSysBlockPath
+		openFile = oldOpenFile
+	})
+
+	prepareMQScheduler(t, sysBlockPath, "sda", "mq-deadline")
+
+	openFile = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EACCES}
+	}
+
+	err := moduleSetup(t.Context(), nil)
+	if !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("moduleSetup(ctx, nil) = %v, want error wrapping %v", err, syscall.EACCES)
 	}
 }

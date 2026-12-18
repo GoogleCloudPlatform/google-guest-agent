@@ -19,9 +19,11 @@ package iosched
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/GoogleCloudPlatform/galog"
 
@@ -37,6 +39,8 @@ const (
 var (
 	// sysBlockPath is the path to the linux block directory within sys fs.
 	sysBlockPath = "/sys/block"
+	// openFile opens a scheduler file; overridden in tests.
+	openFile = os.OpenFile
 )
 
 // NewModule returns a new iosched module.
@@ -73,8 +77,12 @@ func moduleSetup(ctx context.Context, _ any) error {
 
 		schedPath := filepath.Join(sysBlockPath, dev, "queue", "scheduler")
 		galog.V(1).Debugf("Writing scheduler file for %s to %s", dev, schedPath)
-		f, err := os.OpenFile(schedPath, os.O_WRONLY|os.O_TRUNC, 0700)
+		f, err := openFile(schedPath, os.O_WRONLY|os.O_TRUNC, 0700)
 		if err != nil {
+			if errors.Is(err, syscall.EROFS) {
+				galog.Warnf("Skipping read-only scheduler file for %s: %v", dev, err)
+				continue
+			}
 			return fmt.Errorf("failed to open scheduler file: %w", err)
 		}
 		defer f.Close()
