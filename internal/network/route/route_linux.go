@@ -408,6 +408,10 @@ func (lc *linuxClient) Setup(ctx context.Context, opts *service.Options) error {
 
 	// Fallback route setup uses ip commands.
 	for _, nic := range opts.FilteredNICConfigs() {
+		if nic.IsUnmanagedMlx5() {
+			galog.Debugf("Skipping route setup for unmanaged mlx5 interface index %d", nic.Index)
+			continue
+		}
 		if nic.Interface == nil {
 			galog.Debugf("Skipping route setup for interface index %d: interface is nil", nic.Index)
 			continue

@@ -18,6 +18,8 @@ package network
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/cfg"
@@ -156,5 +158,77 @@ func TestRouteChanged(t *testing.T) {
 				t.Errorf("routeChanged(%v) = %t, want %t", test.nicConfigs, got, test.want)
 			}
 		})
+	}
+}
+
+func setupUnmanagedMlx5Sysfs(t *testing.T, iface string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(nic.OverrideSysfsRoot(root))
+	for _, bdf := range []string{"0001:03:00.0", "0001:03:00.1"} {
+		devDir := filepath.Join(root, "devices", "pci", bdf)
+		if err := os.MkdirAll(devDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "vendor"), []byte("0x15b3\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/vendor) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "device"), []byte("0x1025\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/device) failed: %v", devDir, err)
+		}
+		busDir := filepath.Join(root, "bus", "pci", "devices")
+		if err := os.MkdirAll(busDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", busDir, err)
+		}
+		if err := os.Symlink(devDir, filepath.Join(busDir, bdf)); err != nil {
+			t.Fatalf("os.Symlink(%q) failed: %v", bdf, err)
+		}
+	}
+	netDir := filepath.Join(root, "class", "net", iface)
+	if err := os.MkdirAll(netDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", netDir, err)
+	}
+	if err := os.Symlink(filepath.Join(root, "devices", "pci", "0001:03:00.0"), filepath.Join(netDir, "device")); err != nil {
+		t.Fatalf("os.Symlink(%q/device) failed: %v", iface, err)
+	}
+}
+
+func TestRouteChangedSkipsUnmanagedMlx5(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	setupUnmanagedMlx5Sysfs(t, "enP1s3f0np0")
+
+	desc, err := metadata.UnmarshalDescriptor(`{
+		"instance": {
+			"networkInterfaces": [
+				{
+					"mac": "00:00:00:00:00:01",
+					"forwardedIps": ["10.128.0.23/32"]
+				}
+			]
+		}
+	}`)
+	if err != nil {
+		t.Fatalf("metadata.UnmarshalDescriptor() failed: %v", err)
+	}
+
+	oldClient := run.Client
+	run.Client = testRunner{hasExtraRoutes: true}
+	t.Cleanup(func() { run.Client = oldClient })
+
+	nics := []*nic.Configuration{
+		{
+			Index: 1,
+			Interface: &ethernet.Interface{
+				NameOp: func() string { return "enP1s3f0np0" },
+			},
+			ExtraAddresses: address.NewExtraAddresses(desc.Instance().NetworkInterfaces()[0], cfg.Retrieve(), nil),
+		},
+	}
+
+	mod := &module{}
+	if got := mod.routeChanged(t.Context(), nics); got {
+		t.Errorf("routeChanged(unmanaged mlx5) = %t, want false", got)
 	}
 }

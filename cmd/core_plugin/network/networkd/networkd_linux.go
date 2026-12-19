@@ -247,9 +247,9 @@ func (sn *Module) RollbackDropins(nics []*nic.Configuration, filePrefix string, 
 	galog.Debugf("Rolling back systemd-networkd drop-in files.")
 
 	for _, nic := range nics {
-		// If this is the active network manager, we only want to rollback the
-		// primary NIC if we are not managing it.
-		if active && (nic.Index != 0 || nic.ShouldManage()) {
+		// If this is the active network manager, we only want to rollback NICs
+		// that we are not managing.
+		if active && nic.ShouldManage() {
 			continue
 		}
 
@@ -623,9 +623,9 @@ func (sn *Module) Rollback(ctx context.Context, opts *service.Options, active bo
 
 	// Rollback ethernet interfaces.
 	for _, nic := range opts.FilteredNICConfigs() {
-		// If this is the active network manager, we only want to rollback the
-		// primary NIC if we are not managing it.
-		if active && (nic.Index != 0 || nic.ShouldManage()) {
+		// If this is the active network manager, we only want to rollback NICs
+		// that we are not managing.
+		if active && nic.ShouldManage() {
 			continue
 		}
 
