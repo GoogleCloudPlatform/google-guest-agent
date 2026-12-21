@@ -911,6 +911,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"AuthorizedPrincipalsCommandUser root",
 				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandPaths[0]),
 				"AuthorizedKeysCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -931,6 +932,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"TrustedUserCAKeys /etc/ssh/oslogin_trustedca.pub",
 				"AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k",
 				"AuthorizedPrincipalsCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -955,6 +957,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"AuthorizedKeysCommandUser root",
 				"AuthenticationMethods publickey,keyboard-interactive",
 				"ChallengeResponseAuthentication yes",
+				"Match all",
 				"Include /var/google-users.d/*",
 				"Match User sa_*",
 				"AuthenticationMethods publickey",
@@ -980,6 +983,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"AuthorizedPrincipalsCommandUser root",
 				"AuthenticationMethods publickey,keyboard-interactive",
 				"ChallengeResponseAuthentication yes",
+				"Match all",
 				"Include /var/google-users.d/*",
 				"Match User sa_*",
 				"AuthenticationMethods publickey",
@@ -1001,6 +1005,7 @@ func TestSetupOpenSSH(t *testing.T) {
 			expectedLines: []string{
 				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandSKPaths[0]),
 				"AuthorizedKeysCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -1019,6 +1024,7 @@ func TestSetupOpenSSH(t *testing.T) {
 			expectedLines: []string{
 				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandPaths[0]),
 				"AuthorizedKeysCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -1041,6 +1047,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"AuthorizedPrincipalsCommandUser root",
 				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandPaths[0]),
 				"AuthorizedKeysCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -1061,6 +1068,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"TrustedUserCAKeys /etc/ssh/oslogin_trustedca.pub",
 				"AuthorizedPrincipalsCommand /usr/bin/google_authorized_principals %u %k",
 				"AuthorizedPrincipalsCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -1082,6 +1090,7 @@ func TestSetupOpenSSH(t *testing.T) {
 				"AuthorizedKeysCommandUser root",
 				"AuthenticationMethods publickey,keyboard-interactive",
 				"ChallengeResponseAuthentication yes",
+				"Match all",
 				"Include /var/google-users.d/*",
 				"Match User sa_*",
 				"AuthenticationMethods publickey",
@@ -1103,6 +1112,7 @@ func TestSetupOpenSSH(t *testing.T) {
 			expectedLines: []string{
 				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandSKPaths[0]),
 				"AuthorizedKeysCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			},
 		},
@@ -1498,6 +1508,7 @@ func TestSetupOpenSSHInclude(t *testing.T) {
 				}
 			}`,
 			wantExtraLines: []string{
+				"Match all",
 				"Include " + googleUsersIncludeGlob,
 			},
 			wantBlockCount: 2,
@@ -1562,6 +1573,7 @@ func TestSetupOpenSSHInclude(t *testing.T) {
 				}
 			}`,
 			wantExtraLines: []string{
+				"Match all",
 				"Include " + googleUsersIncludeGlob,
 			},
 			wantBlockCount: 2,
@@ -1604,6 +1616,7 @@ func TestSetupOpenSSHInclude(t *testing.T) {
 				}
 			}`,
 			wantExtraLines: []string{
+				"Match all",
 				"Include " + googleUsersIncludeGlob,
 			},
 			wantBlockCount: 2,
@@ -1633,6 +1646,7 @@ func TestSetupOpenSSHInclude(t *testing.T) {
 				}
 			}`,
 			wantExtraLines: []string{
+				"Match all",
 				"Include " + googleUsersIncludeGlob,
 			},
 			wantBlockCount: 2,
@@ -1686,6 +1700,7 @@ func TestSetupOpenSSHInclude(t *testing.T) {
 			initialSSHDConfig: strings.Join([]string{
 				"Port 22",
 				osloginConfigOpts.Delimiters.Start,
+				"Match all",
 				"Include " + googleUsersIncludeGlob,
 				osloginConfigOpts.Delimiters.End,
 			}, "\n") + "\n",
@@ -1745,7 +1760,66 @@ func TestSetupOpenSSHInclude(t *testing.T) {
 				}
 			}`,
 			wantExtraLines: []string{
+				"Match all",
 				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "debian-12-trailing-match-block-upgrades-stale-footer",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "12", Version: osinfo.Ver{Major: 12, Length: 1}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true"
+					}
+				}
+			}`,
+			initialSSHDConfig: strings.Join([]string{
+				"Port 22",
+				"Match Address 203.0.113.0/24",
+				"    PermitRootLogin no",
+				osloginConfigOpts.Delimiters.Start,
+				"Include " + googleUsersIncludeGlob,
+				osloginConfigOpts.Delimiters.End,
+			}, "\n") + "\n",
+			wantExtraLines: []string{
+				"Port 22",
+				"Match Address 203.0.113.0/24",
+				"    PermitRootLogin no",
+				"Match all",
+				"Include " + googleUsersIncludeGlob,
+			},
+			wantBlockCount: 2,
+		},
+		{
+			name: "debian-12-trailing-match-block-with-2fa",
+			info: osinfo.OSInfo{OS: "debian", VersionID: "12", Version: osinfo.Ver{Major: 12, Length: 1}},
+			mdsJSON: `
+			{
+				"instance": {
+					"attributes": {
+						"enable-oslogin": "true",
+						"enable-oslogin-2fa": "true"
+					}
+				}
+			}`,
+			initialSSHDConfig: strings.Join([]string{
+				"Port 22",
+				"Match Address 203.0.113.0/24",
+				"    PermitRootLogin no",
+			}, "\n") + "\n",
+			wantExtraLines: []string{
+				"AuthenticationMethods publickey,keyboard-interactive",
+				"ChallengeResponseAuthentication yes",
+				"Port 22",
+				"Match Address 203.0.113.0/24",
+				"    PermitRootLogin no",
+				"Match all",
+				"Include " + googleUsersIncludeGlob,
+				"Match User sa_*",
+				"AuthenticationMethods publickey",
 			},
 			wantBlockCount: 2,
 		},
@@ -2485,6 +2559,7 @@ func TestRetryFailConfiguration(t *testing.T) {
 				"AuthorizedPrincipalsCommandUser root",
 				fmt.Sprintf("AuthorizedKeysCommand %s", module.authorizedKeysCommandPaths[0]),
 				"AuthorizedKeysCommandUser root",
+				"Match all",
 				"Include /var/google-users.d/*",
 			})
 			checkTestFile(t, module.nsswitchConfigPath, []string{
