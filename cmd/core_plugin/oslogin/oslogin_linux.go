@@ -645,7 +645,10 @@ func (mod *osloginModule) setupOpenSSH(desc *metadata.Descriptor, info osinfo.OS
 
 	bottomBlock := textconfig.NewBlock(textconfig.Bottom)
 	if supportsSSHDInclude(info) {
-		// Source per-user config from /var/google-users.d.
+		// Close any preceding administrator Match block so the Include below is
+		// not conditionally scoped to it, then source per-user config from
+		// /var/google-users.d.
+		bottomBlock.Append("Match", "all")
 		bottomBlock.Append("Include", googleUsersIncludeGlob)
 	} else {
 		// Intentionally omit Include on older OSes (Debian < 11, Ubuntu < 20.04,
