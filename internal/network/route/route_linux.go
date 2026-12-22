@@ -19,6 +19,7 @@ package route
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -30,8 +31,12 @@ import (
 	"golang.org/x/exp/maps"
 )
 
+const defaultIPv6StatePath = "/proc/net/if_inet6"
+
 // linuxClient is the linux implementation of the routeOperations interface.
-type linuxClient struct{}
+type linuxClient struct {
+	ipv6StatePath string
+}
 
 // routeArgs is a helper struct to build route commands.
 type routeArgs struct {
@@ -39,7 +44,10 @@ type routeArgs struct {
 }
 
 // newArgs creates a new routeArgs.
-func newArgs() *routeArgs {
+func newArgs(ipv6 bool) *routeArgs {
+	if ipv6 {
+		return &routeArgs{slice: []string{"-6", "route"}}
+	}
 	return &routeArgs{slice: []string{"route"}}
 }
 
@@ -50,7 +58,7 @@ func (ra *routeArgs) add(tokens ...string) {
 
 // init initializes the linux route client.
 func init() {
-	client = &linuxClient{}
+	client = &linuxClient{ipv6StatePath: defaultIPv6StatePath}
 }
 
 // Add adds a route to the route table.
@@ -63,7 +71,7 @@ func (lc *linuxClient) Add(ctx context.Context, route Handle) error {
 		return fmt.Errorf("destination is required")
 	}
 
-	args := newArgs()
+	args := newArgs(route.Destination.IsIPv6())
 	args.add("add")
 	args.add("to", route.Table, route.Destination.String())
 
@@ -101,7 +109,7 @@ func (lc *linuxClient) Delete(ctx context.Context, route Handle) error {
 		return fmt.Errorf("interface name is unspecified")
 	}
 
-	args := newArgs()
+	args := newArgs(route.Destination.IsIPv6())
 	args.add("delete")
 	args.add("to", route.Table, route.Destination.String())
 	args.add("dev", route.InterfaceName)
@@ -133,7 +141,7 @@ func (lc *linuxClient) Find(ctx context.Context, opts Options) ([]Handle, error)
 		return nil, fmt.Errorf("table is required")
 	}
 
-	args := newArgs()
+	args := newArgs(opts.IPv6)
 
 	args.add("list", "table", opts.Table)
 
@@ -166,6 +174,16 @@ func (lc *linuxClient) listRoutes(ctx context.Context, cmdOpts Options, args []s
 	opts := run.Options{OutputType: run.OutputStdout, Name: "ip", Args: args}
 	res, err := run.WithContext(ctx, opts)
 	if err != nil {
+		// On Linux kernels where IPv6 is disabled via sysctl or before any IPv6
+		// address has been assigned, FIB6 table local (255) is not allocated yet
+		// and iproute2 exits non-zero with "FIB table does not exist" (or
+		// "Address family not supported by protocol" if AF_INET6 is unavailable).
+		// Treat both as an empty IPv6 route table so IPv4 route management is
+		// unaffected.
+		if cmdOpts.IPv6 && isIPv6TableUnavailable(err) {
+			galog.V(2).Debugf("IPv6 route table %q unavailable, treating as empty: %v", cmdOpts.Table, err)
+			return nil, nil
+		}
 		return nil, err
 	}
 
@@ -270,25 +288,34 @@ func (lc *linuxClient) MissingRoutes(ctx context.Context, iface string, addresse
 
 	config := cfg.Retrieve()
 
-	// Ethernet Proto ID is left out to ensure we don't mark routes as missing that
-	// are already installed for the given interface.
-	opts := Options{
+	ipv6Supported := lc.ipv6Enabled()
+	if ipv6Supported {
+		// Ethernet Proto ID is left out to ensure we don't mark routes as missing that
+		// are already installed for the given interface.
+		ipv6Opts := Options{
+			Table:  "local",
+			Type:   "local",
+			Device: iface,
+			IPv6:   true,
+		}
+
+		ipv6Routes, err := lc.Find(ctx, ipv6Opts)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find IPv6 routes: %w", err)
+		}
+
+		for _, route := range ipv6Routes {
+			ignoreAddrs = append(ignoreAddrs, route.Destination)
+		}
+	}
+
+	ipv4Opts := Options{
 		Table:  "local",
+		Scope:  "host",
 		Type:   "local",
 		Device: iface,
 	}
-
-	ipv6Routes, err := lc.Find(ctx, opts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to find IPv6 routes: %w", err)
-	}
-
-	for _, route := range ipv6Routes {
-		ignoreAddrs = append(ignoreAddrs, route.Destination)
-	}
-
-	opts.Scope = "host"
-	ipv4Routes, err := lc.Find(ctx, opts)
+	ipv4Routes, err := lc.Find(ctx, ipv4Opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find IPv4 routes: %w", err)
 	}
@@ -304,6 +331,10 @@ func (lc *linuxClient) MissingRoutes(ctx context.Context, iface string, addresse
 	var addrs []*address.IPAddr
 
 	for _, addr := range wantedRoutes {
+		if addr.IsIPv6() && !ipv6Supported {
+			galog.V(2).Debugf("IPv6 is disabled on the host, skipping IPv6 route %q for interface %q", addr.String(), iface)
+			continue
+		}
 		addrs = append(addrs, addr)
 	}
 
@@ -330,18 +361,37 @@ func (lc *linuxClient) MissingRoutes(ctx context.Context, iface string, addresse
 func (lc *linuxClient) ExtraRoutes(ctx context.Context, iface string, wantedRoutes address.IPAddressMap) ([]Handle, error) {
 	config := cfg.Retrieve()
 
-	// Only want to delete extra routes that are set by the guest agent.
-	opts := Options{
+	var ipv6Routes []Handle
+	if lc.ipv6Enabled() {
+		// Only want to delete extra routes that are set by the guest agent.
+		ipv6Opts := Options{
+			Table:  "local",
+			Type:   "local",
+			Device: iface,
+			Proto:  config.IPForwarding.EthernetProtoID,
+			IPv6:   true,
+		}
+
+		var err error
+		ipv6Routes, err = lc.Find(ctx, ipv6Opts)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find IPv6 routes: %w", err)
+		}
+	}
+
+	ipv4Opts := Options{
 		Table:  "local",
+		Scope:  "host",
 		Type:   "local",
 		Device: iface,
 		Proto:  config.IPForwarding.EthernetProtoID,
 	}
-
-	allRoutes, err := lc.Find(ctx, opts)
+	ipv4Routes, err := lc.Find(ctx, ipv4Opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to find routes: %w", err)
+		return nil, fmt.Errorf("failed to find IPv4 routes: %w", err)
 	}
+
+	allRoutes := append(ipv6Routes, ipv4Routes...)
 
 	var res []Handle
 	for _, rt := range allRoutes {
@@ -363,26 +413,35 @@ func (lc *linuxClient) ExtraRoutes(ctx context.Context, iface string, wantedRout
 func (lc *linuxClient) RemoveRoutes(ctx context.Context, iface string) error {
 	config := cfg.Retrieve()
 
-	opts := Options{
+	if lc.ipv6Enabled() {
+		ipv6Opts := Options{
+			Table:  "local",
+			Type:   "local",
+			Proto:  config.IPForwarding.EthernetProtoID,
+			Device: iface,
+			IPv6:   true,
+		}
+
+		ipv6Routes, err := lc.Find(ctx, ipv6Opts)
+		if err != nil {
+			return fmt.Errorf("failed to find IPv6 routes: %w", err)
+		}
+
+		for _, deleteMe := range ipv6Routes {
+			if err := lc.Delete(ctx, deleteMe); err != nil {
+				return fmt.Errorf("failed to delete route: %v", err)
+			}
+		}
+	}
+
+	ipv4Opts := Options{
 		Table:  "local",
+		Scope:  "host",
 		Type:   "local",
 		Proto:  config.IPForwarding.EthernetProtoID,
 		Device: iface,
 	}
-
-	ipv6Routes, err := lc.Find(ctx, opts)
-	if err != nil {
-		return fmt.Errorf("failed to find IPv6 routes: %w", err)
-	}
-
-	for _, deleteMe := range ipv6Routes {
-		if err := lc.Delete(ctx, deleteMe); err != nil {
-			return fmt.Errorf("failed to delete route: %v", err)
-		}
-	}
-
-	opts.Scope = "host"
-	ipv4Routes, err := lc.Find(ctx, opts)
+	ipv4Routes, err := lc.Find(ctx, ipv4Opts)
 	if err != nil {
 		return fmt.Errorf("failed to find IPv4 routes: %w", err)
 	}
@@ -458,4 +517,20 @@ func (lc *linuxClient) Setup(ctx context.Context, opts *service.Options) error {
 	}
 	galog.Debugf("Finished ip route setup.")
 	return nil
+}
+
+// ipv6Enabled reports whether the kernel IPv6 stack is available on the host.
+func (lc *linuxClient) ipv6Enabled() bool {
+	_, err := os.Stat(lc.ipv6StatePath)
+	return err == nil
+}
+
+// isIPv6TableUnavailable reports whether a non-nil ip -6 route list error
+// indicates that AF_INET6 is disabled in the kernel or the FIB6 table has not
+// been allocated yet.
+func isIPv6TableUnavailable(err error) bool {
+	msg := err.Error()
+	afUnsupported := strings.Contains(msg, "Address family not supported by protocol")
+	fibMissing := strings.Contains(msg, "FIB table does not exist")
+	return afUnsupported || fibMissing
 }
