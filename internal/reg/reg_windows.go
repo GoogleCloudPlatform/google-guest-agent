@@ -114,3 +114,16 @@ func Delete(name string) error {
 	}
 	return nil
 }
+
+// DeleteValue deletes a single value from the given registry key. It returns
+// registry.ErrNotExist if the key or value does not exist.
+func DeleteValue(key, name string) error {
+	galog.V(3).Debugf("Deleting registry value %q from key %q", name, key)
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+
+	return k.DeleteValue(name)
+}
