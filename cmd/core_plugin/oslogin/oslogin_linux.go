@@ -50,9 +50,8 @@ const (
 	// defaultPipePath is the default path to the ssh trusted ca pipe.
 	defaultPipePath = "/etc/ssh/oslogin_trustedca.pub"
 
-	// defaultPipeMode is the default mode for the ssh trusted ca pipe, it aligns
-	// with the distribution's default mode for /etc/ssh/.
-	defaultPipeMode = 0755
+	// defaultPipeMode is the default mode for the ssh trusted ca pipe.
+	defaultPipeMode = 0644
 
 	// sshcaEventWatcherID is the ID of the ssh trusted ca pipe event watcher.
 	sshcaEventWatcherID = "oslogin-sshca-pipe-event-watcher"

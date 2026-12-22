@@ -21,9 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/events"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/metadata"
@@ -206,5 +209,126 @@ func TestOSLoginMDSCertificatesWireJSON(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("osloginMDSCertificates(ctx, client) diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestSSHCAPipePermissionsAndRead(t *testing.T) {
+	if sshcaPipeWatcherOpts.Mode != 0644 {
+		t.Fatalf("sshcaPipeWatcherOpts.Mode = %#o, want 0644", sshcaPipeWatcherOpts.Mode)
+	}
+
+	// Ensure a deterministic umask so Mkfifo mode bits are asserted accurately.
+	oldUmask := syscall.Umask(0022)
+	t.Cleanup(func() { syscall.Umask(oldUmask) })
+
+	_ = setupTestRunner(t, false)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	pipeDir := filepath.Join(t.TempDir(), "ssh")
+	opts := sshcaPipeWatcherOpts
+	opts.PipePath = filepath.Join(pipeDir, "oslogin_trustedca.pub")
+	opts.ReadEventID = "test-oslogin-sshca-pipe,read"
+
+	watcher := pipewatcher.New("test-oslogin-sshca-watcher", opts)
+
+	type runResult struct {
+		data any
+		err  error
+	}
+	runCh := make(chan runResult, 1)
+	go func() {
+		_, data, err := watcher.Run(ctx, opts.ReadEventID)
+		runCh <- runResult{data: data, err: err}
+	}()
+
+	var info os.FileInfo
+	var err error
+	for {
+		info, err = os.Stat(opts.PipePath)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) {
+			t.Fatalf("os.Stat(%q) failed unexpectedly: %v", opts.PipePath, err)
+		}
+		select {
+		case res := <-runCh:
+			t.Fatalf("watcher.Run() returned before creating pipe: %v", res.err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for pipe %q to be created: %v", opts.PipePath, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if info.Mode()&os.ModeNamedPipe == 0 {
+		t.Errorf("pipe %q mode = %v, want named pipe", opts.PipePath, info.Mode())
+	}
+	if got, want := info.Mode().Perm(), os.FileMode(0644); got != want {
+		t.Errorf("pipe %q permissions = %#o, want %#o", opts.PipePath, got, want)
+	}
+
+	dirInfo, err := os.Stat(pipeDir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) failed unexpectedly: %v", pipeDir, err)
+	}
+	if got, want := dirInfo.Mode().Perm(), os.FileMode(0755); got != want {
+		t.Errorf("pipe dir %q permissions = %#o, want %#o", pipeDir, got, want)
+	}
+
+	type readResult struct {
+		data string
+		err  error
+	}
+	readCh := make(chan readResult, 1)
+	go func() {
+		f, err := os.OpenFile(opts.PipePath, os.O_RDONLY, 0)
+		if err != nil {
+			readCh <- readResult{err: err}
+			return
+		}
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		readCh <- readResult{data: string(b), err: err}
+	}()
+
+	var res runResult
+	select {
+	case res = <-runCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for watcher.Run(): %v", ctx.Err())
+	}
+	if res.err != nil {
+		t.Fatalf("watcher.Run() failed unexpectedly: %v", res.err)
+	}
+
+	wantCert := "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAITest1"
+	client := &mdsTestClient{
+		certs: &Certificates{
+			Certs: []TrustedCert{{PublicKey: wantCert}},
+		},
+	}
+	handler := newPipeEventHandler("subscriber-id,pipe-perms", client)
+	defer handler.Close()
+
+	cont, noop, err := handler.writeFile(ctx, opts.ReadEventID, nil, &events.EventData{Data: res.data})
+	if err != nil {
+		t.Fatalf("writeFile() failed unexpectedly: %v", err)
+	}
+	if !cont || noop {
+		t.Errorf("writeFile() = (%t, %t), want (true, false)", cont, noop)
+	}
+
+	select {
+	case got := <-readCh:
+		if got.err != nil {
+			t.Fatalf("reading from pipe %q failed: %v", opts.PipePath, got.err)
+		}
+		if got.data != wantCert {
+			t.Errorf("pipe content = %q, want %q", got.data, wantCert)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out reading from pipe %q: %v", opts.PipePath, ctx.Err())
 	}
 }
