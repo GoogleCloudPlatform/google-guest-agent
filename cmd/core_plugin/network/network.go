@@ -242,7 +242,7 @@ func (mod *module) networkMetadataChanged(mds *metadata.Descriptor, config *cfg.
 // interfaces configuration.
 func (mod *module) routeChanged(ctx context.Context, nicConfigs []*nic.Configuration) bool {
 	for _, nic := range nicConfigs {
-		if nic.Invalid || nic.Interface == nil {
+		if nic.Invalid || nic.Interface == nil || nic.IsUnmanagedMlx5() {
 			continue
 		}
 		wantedRoutes := nic.ExtraAddresses.MergedMap()

@@ -352,9 +352,9 @@ func (sn *serviceNetworkManager) Rollback(ctx context.Context, opts *service.Opt
 	var deleteMe []removeOp
 
 	for _, nic := range opts.FilteredNICConfigs() {
-		// If this is the active network manager, we only want to rollback the
-		// primary NIC if we are not managing it.
-		if active && (nic.Index != 0 || nic.ShouldManage()) {
+		// If this is the active network manager, we only want to rollback NICs
+		// that we are not managing.
+		if active && nic.ShouldManage() {
 			continue
 		}
 

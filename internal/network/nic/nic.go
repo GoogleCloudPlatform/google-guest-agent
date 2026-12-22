@@ -71,6 +71,9 @@ func isUbuntu1804() bool {
 
 // ShouldManage returns true if the NIC should be managed by the network manager.
 func (c *Configuration) ShouldManage() bool {
+	if c.IsUnmanagedMlx5() {
+		return false
+	}
 	// Ubuntu 18.04 uses dhclient to manage the network interfaces as networkd
 	// version it comes with is too old and doesn't support features like
 	// networkctl reload. However, default config OS writes does manage the

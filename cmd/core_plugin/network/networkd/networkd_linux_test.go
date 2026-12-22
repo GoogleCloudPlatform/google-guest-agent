@@ -1683,3 +1683,94 @@ func TestRollbackDropins(t *testing.T) {
 		})
 	}
 }
+
+func setupUnmanagedMlx5Sysfs(t *testing.T, iface string) {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(nic.OverrideSysfsRoot(root))
+	for _, bdf := range []string{"0001:03:00.0", "0001:03:00.1"} {
+		devDir := filepath.Join(root, "devices", "pci", bdf)
+		if err := os.MkdirAll(devDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "vendor"), []byte("0x15b3\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/vendor) failed: %v", devDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "device"), []byte("0x1025\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q/device) failed: %v", devDir, err)
+		}
+		busDir := filepath.Join(root, "bus", "pci", "devices")
+		if err := os.MkdirAll(busDir, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", busDir, err)
+		}
+		if err := os.Symlink(devDir, filepath.Join(busDir, bdf)); err != nil {
+			t.Fatalf("os.Symlink(%q) failed: %v", bdf, err)
+		}
+	}
+	netDir := filepath.Join(root, "class", "net", iface)
+	if err := os.MkdirAll(netDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", netDir, err)
+	}
+	if err := os.Symlink(filepath.Join(root, "devices", "pci", "0001:03:00.0"), filepath.Join(netDir, "device")); err != nil {
+		t.Fatalf("os.Symlink(%q/device) failed: %v", iface, err)
+	}
+}
+
+func TestRollbackUnmanagedMlx5Active(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed: %v", err)
+	}
+	setupUnmanagedMlx5Sysfs(t, "enP1s3f0np0")
+
+	configDir := filepath.Join(t.TempDir(), "systemd", "network")
+	dropinDir := filepath.Join(t.TempDir(), "systemd", "dropins")
+	mod := &Module{
+		configDir:          configDir,
+		dropinDir:          dropinDir,
+		priority:           defaultSystemdNetworkdPriority,
+		deprecatedPriority: deprecatedPriority,
+	}
+
+	roceFile := mod.networkFile("enP1s3f0np0")
+	managedFile := mod.networkFile("eth1")
+	roceDropin := mod.dropinFile("20-google-guest-agent", "enP1s3f0np0")
+	managedDropin := mod.dropinFile("20-google-guest-agent", "eth1")
+	for _, f := range []string{roceFile, managedFile, roceDropin, managedDropin} {
+		if err := os.MkdirAll(filepath.Dir(f), 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", filepath.Dir(f), err)
+		}
+		if err := os.WriteFile(f, []byte("[Match]\nName=test\n"), 0644); err != nil {
+			t.Fatalf("os.WriteFile(%q) failed: %v", f, err)
+		}
+	}
+
+	nics := []*nic.Configuration{
+		{Index: 1, Interface: &ethernet.Interface{NameOp: func() string { return "eth1" }}},
+		{Index: 2, Interface: &ethernet.Interface{NameOp: func() string { return "enP1s3f0np0" }}},
+	}
+	opts := service.NewOptions(nil, nics)
+
+	rolledBack, err := mod.Rollback(t.Context(), opts, true)
+	if err != nil {
+		t.Fatalf("Rollback(active=true) failed: %v", err)
+	}
+	if !rolledBack {
+		t.Errorf("Rollback(active=true) = false, want true")
+	}
+	if file.Exists(roceFile, file.TypeFile) {
+		t.Errorf("Rollback(active=true) kept unmanaged mlx5 network file %q", roceFile)
+	}
+	if !file.Exists(managedFile, file.TypeFile) {
+		t.Errorf("Rollback(active=true) removed managed secondary network file %q", managedFile)
+	}
+
+	if err := mod.RollbackDropins(nics, "20-google-guest-agent", true); err != nil {
+		t.Fatalf("RollbackDropins(active=true) failed: %v", err)
+	}
+	if file.Exists(roceDropin, file.TypeFile) {
+		t.Errorf("RollbackDropins(active=true) kept unmanaged mlx5 drop-in %q", roceDropin)
+	}
+	if !file.Exists(managedDropin, file.TypeFile) {
+		t.Errorf("RollbackDropins(active=true) removed managed secondary drop-in %q", managedDropin)
+	}
+}
