@@ -22,8 +22,8 @@ import (
 	"slices"
 	"testing"
 
-	"golang.org/x/crypto/ssh"
 	// allowlist:crypto/rsa
+	"golang.org/x/crypto/ssh"
 )
 
 func TestGetUserKey(t *testing.T) {
