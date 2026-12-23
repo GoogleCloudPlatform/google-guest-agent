@@ -142,11 +142,20 @@ init-git:
 	$(Q)git init && git add .
 	$(Q)git diff-index --quiet HEAD || git commit -m "Baseline"
 
+# Matches the comments in which protoc and its Go plugins record their versions.
+# check-protos ignores these lines: a new release of one of the tools changes
+# them in every generated file even when the generated code stays the same.
+PBGO_VERSION_RE = ^//[[:space:]]+(-[[:space:]]+)?protoc(-gen-go(-grpc)?)?[[:space:]]+v[0-9][0-9A-Za-z.+-]*$$
+
 check-protos:
 	$(Q)echo "Checking for uncommitted proto changes..."
-	$(Q)if git status --porcelain | grep ".pb.go$$"; then \
+	$(Q)git status --porcelain | grep '^??.*\.pb\.go$$'; untracked=$$?; \
+	git --no-pager diff --no-ext-diff --exit-code -I'$(PBGO_VERSION_RE)' HEAD -- '*.pb.go'; changed=$$?; \
+	if [ $$changed -gt 1 ]; then \
+		echo "Error: Could not compare the proto files. This check needs Git 2.30 or newer."; \
+		exit 1; \
+	elif [ $$untracked -eq 0 ] || [ $$changed -eq 1 ]; then \
 		echo "Error: The proto files above are out of sync. Re-generate them and commit the changes."; \
-		git --no-pager diff; \
 		exit 1; \
 	else \
 		echo "Proto files are clean."; \
