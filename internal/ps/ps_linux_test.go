@@ -17,7 +17,6 @@
 package ps
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path"
@@ -70,7 +69,7 @@ func setupProc(t *testing.T, entries []*Process) {
 		}
 
 		// Write a stat file.
-		statFileContents := []byte("0 0 0 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0")
+		statFileContents := []byte("0 (test) 0 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0")
 		err = os.WriteFile(path.Join(procDir, "stat"), statFileContents, 0755)
 		if err != nil {
 			t.Fatalf("os.WriteFile() failed to write stat file: %+v", err)
@@ -209,18 +208,75 @@ func TestMemory(t *testing.T) {
 
 // TestCPUUsage tests whether CPUUsage() returns the correct CPU usage.
 func TestCPUUsage(t *testing.T) {
-	procs := []*Process{
-		&Process{1, "", nil},
+	tests := []struct {
+		name    string
+		stat    string
+		uptime  string
+		want    float64
+		wantErr bool
+	}{
+		{
+			name:   "simple_comm",
+			stat:   "1 (test) S 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0",
+			uptime: "100 200",
+			want:   0.125,
+		},
+		{
+			name:   "comm_with_spaces",
+			stat:   "1 (my test prog) S 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0",
+			uptime: "100 200",
+			want:   0.125,
+		},
+		{
+			name:   "comm_with_parens_and_spaces",
+			stat:   "1 (my (weird) prog) S 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0",
+			uptime: "100 200",
+			want:   0.125,
+		},
+		{
+			name:    "missing_closing_paren",
+			stat:    "1 test S 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000",
+			uptime:  "100 200",
+			wantErr: true,
+		},
+		{
+			name:    "truncated_fields",
+			stat:    "1 (test) S 0 0 0",
+			uptime:  "100 200",
+			wantErr: true,
+		},
+		{
+			name:    "empty_uptime",
+			stat:    "1 (test) S 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0",
+			uptime:  "",
+			wantErr: true,
+		},
+		{
+			name:   "non_positive_elapsed_time",
+			stat:   "1 (test) S 0 0 0 0 0 0 0 0 0 0 500 500 0 0 0 0 0 0 2000 0 0 0",
+			uptime: "10 20",
+			want:   0,
+		},
 	}
-	setupProc(t, procs)
-	ctx := context.Background()
 
-	actual, err := CPUUsage(ctx, 1)
-	if err != nil {
-		t.Fatalf("ps.CPUUsage() returned error: %+v, expected: nil", err)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setupProc(t, []*Process{{PID: 1}})
+			lc := Client.(*linuxClient)
+			if err := os.WriteFile(path.Join(lc.procDir, "1", "stat"), []byte(tc.stat), 0644); err != nil {
+				t.Fatalf("os.WriteFile(stat) = %v", err)
+			}
+			if err := os.WriteFile(path.Join(lc.procDir, "uptime"), []byte(tc.uptime), 0644); err != nil {
+				t.Fatalf("os.WriteFile(uptime) = %v", err)
+			}
 
-	if actual != 0.125 {
-		t.Fatalf("ps.CPUUsage() returned: %f, expected: 0.125", actual)
+			actual, err := CPUUsage(t.Context(), 1)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("CPUUsage(t.Context(), 1) with stat=%q, uptime=%q: error = %v, wantErr %t", tc.stat, tc.uptime, err, tc.wantErr)
+			}
+			if !tc.wantErr && actual != tc.want {
+				t.Errorf("CPUUsage(t.Context(), 1) with stat=%q, uptime=%q = %f, want %f", tc.stat, tc.uptime, actual, tc.want)
+			}
+		})
 	}
 }
