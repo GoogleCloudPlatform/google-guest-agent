@@ -581,6 +581,23 @@ func TestReadLastNLines(t *testing.T) {
 		t.Fatalf("Failed to write test file: %v", err)
 	}
 
+	file4 := filepath.Join(tmp, "file4")
+	longLines := []string{strings.Repeat("x", 5000), "middle", strings.Repeat("y", 5000)}
+	if err := os.WriteFile(file4, []byte(strings.Join(longLines, "\n")), 0644); err != nil {
+		t.Fatalf("Failed to write test file: %v", err)
+	}
+
+	file5 := filepath.Join(tmp, "file5")
+	if err := os.WriteFile(file5, []byte("line 1\nline 2\n"), 0644); err != nil {
+		t.Fatalf("Failed to write test file: %v", err)
+	}
+
+	file6 := filepath.Join(tmp, "file6")
+	oversizedLine := strings.Repeat("z", readLastNLinesMaxBytes+512)
+	if err := os.WriteFile(file6, []byte(oversizedLine), 0644); err != nil {
+		t.Fatalf("Failed to write test file: %v", err)
+	}
+
 	tests := []struct {
 		name  string
 		file  string
@@ -638,6 +655,36 @@ func TestReadLastNLines(t *testing.T) {
 			file:  file3,
 			lines: 5,
 			want:  []string{"single line without newline"},
+		},
+		{
+			name:  "multi_chunk_last_2_lines",
+			file:  file4,
+			lines: 2,
+			want:  []string{longLines[1], longLines[2]},
+		},
+		{
+			name:  "multi_chunk_all_lines",
+			file:  file4,
+			lines: 5,
+			want:  longLines,
+		},
+		{
+			name:  "trailing_newline_0_lines",
+			file:  file5,
+			lines: 0,
+			want:  []string{},
+		},
+		{
+			name:  "trailing_newline_2_lines",
+			file:  file5,
+			lines: 2,
+			want:  []string{"line 2", ""},
+		},
+		{
+			name:  "capped_at_max_bytes",
+			file:  file6,
+			lines: 1,
+			want:  []string{oversizedLine[len(oversizedLine)-readLastNLinesMaxBytes:]},
 		},
 	}
 
