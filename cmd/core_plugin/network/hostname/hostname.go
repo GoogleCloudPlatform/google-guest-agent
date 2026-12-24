@@ -94,7 +94,7 @@ func moduleSetup(ctx context.Context, data any) error {
 	}
 
 	fqdn = desc.Instance().Attributes().Hostname()
-	if cfg.Retrieve().Unstable.FQDNAsHostname {
+	if cfg.Retrieve().Unstable.FQDNAsHostname || !isAllowedHostname(fqdn) {
 		hostname = fqdn
 	} else {
 		hostname, _, _ = strings.Cut(fqdn, ".")
@@ -129,6 +129,34 @@ func moduleClose(ctx context.Context) {
 	closePlatform()
 }
 
+// isValidHostname reports whether name is a valid RFC 1123 hostname or FQDN.
+func isValidHostname(name string) bool {
+	name = strings.TrimSuffix(name, ".")
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if !isAlphaNum && (c != '-' || i == 0 || i == len(label)-1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isAllowedHostname(name string) bool {
+	if !isValidHostname(name) {
+		return false
+	}
+	return !disallowedConfigurations[strings.ToLower(strings.TrimSuffix(name, "."))]
+}
+
 // ReconfigureHostname takes a ReconfigureHostnameRequest as a []byte-encoded
 // json blob and returns a ReconfigureHostnameResponse []byte-encoded json blob.
 // The hostname and fqdn are configured independently; a failure in one does
@@ -138,7 +166,7 @@ func moduleClose(ctx context.Context) {
 func ReconfigureHostname(ctx context.Context, _ []byte) ([]byte, error) {
 	var resp ReconfigureHostnameResponse
 	if cfg.Retrieve().Unstable.SetHostname {
-		if disallowedConfigurations[hostname] {
+		if !isAllowedHostname(hostname) {
 			resp.Status |= statusHostnameFailed
 			resp.StatusMessage += fmt.Sprintf("Disallowed hostname: %q", hostname)
 		} else if err := setHostname(ctx, hostname); err != nil {
@@ -150,7 +178,7 @@ func ReconfigureHostname(ctx context.Context, _ []byte) ([]byte, error) {
 	}
 	if cfg.Retrieve().Unstable.SetFQDN {
 		galog.V(1).Debugf("SetFQDN is enabled.")
-		if disallowedConfigurations[fqdn] {
+		if !isAllowedHostname(fqdn) {
 			resp.Status |= statusFQDNFailed
 			resp.StatusMessage += fmt.Sprintf("Disallowed fqdn: %q", fqdn)
 		} else if h, err := fqdnHostname(hostname); err != nil {
@@ -183,6 +211,12 @@ var setFQDN = func(ctx context.Context, hostname, fqdn string) error {
 }
 
 func writeHosts(ctx context.Context, hostname, fqdn, hostsFile string, addrs []net.Addr) error {
+	if !isAllowedHostname(hostname) {
+		return fmt.Errorf("disallowed hostname: %q", hostname)
+	}
+	if !isAllowedHostname(fqdn) {
+		return fmt.Errorf("disallowed fqdn: %q", fqdn)
+	}
 	var gcehosts []byte
 	var aliases string
 	hosts, err := os.ReadFile(hostsFile)
@@ -197,6 +231,9 @@ func writeHosts(ctx context.Context, hostname, fqdn, hostsFile string, addrs []n
 		gcehosts = append(gcehosts, []byte(newline)...)
 	}
 	for _, a := range strings.Split(cfg.Retrieve().Unstable.AdditionalAliases, ",") {
+		if a != "" && !isAllowedHostname(a) {
+			return fmt.Errorf("disallowed alias: %q", a)
+		}
 		aliases += a + " "
 	}
 	gcehosts = append(gcehosts, []byte(fmt.Sprintf("169.254.169.254 metadata.google.internal # Added by Google%s", newline))...)

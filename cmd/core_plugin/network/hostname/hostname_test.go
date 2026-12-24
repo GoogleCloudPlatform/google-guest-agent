@@ -231,6 +231,42 @@ func TestReconfigureHostname(t *testing.T) {
 			hostname: "metadata.google.internal",
 			fqdn:     "metadata.google.internal",
 		},
+		{
+			name: "mds_name_case_and_trailing_dot",
+			cfg: &cfg.Sections{
+				Unstable: &cfg.Unstable{
+					FQDNAsHostname: false,
+					SetHostname:    true,
+					SetFQDN:        true,
+				},
+			},
+			setFQDNFunc:     func(context.Context, string, string) error { return nil },
+			setHostnameFunc: func(context.Context, string) error { return nil },
+			req:             ReconfigureHostnameRequest{},
+			expectedResp: ReconfigureHostnameResponse{
+				Response: command.Response{Status: 3, StatusMessage: `Disallowed hostname: "METADATA.GOOGLE.INTERNAL."Disallowed fqdn: "Metadata.Google.Internal."`},
+			},
+			hostname: "METADATA.GOOGLE.INTERNAL.",
+			fqdn:     "Metadata.Google.Internal.",
+		},
+		{
+			name: "invalid_hostname_and_fqdn",
+			cfg: &cfg.Sections{
+				Unstable: &cfg.Unstable{
+					FQDNAsHostname: false,
+					SetHostname:    true,
+					SetFQDN:        true,
+				},
+			},
+			setFQDNFunc:     func(context.Context, string, string) error { return nil },
+			setHostnameFunc: func(context.Context, string) error { return nil },
+			req:             ReconfigureHostnameRequest{},
+			expectedResp: ReconfigureHostnameResponse{
+				Response: command.Response{Status: 3, StatusMessage: `Disallowed hostname: "-host1"Disallowed fqdn: "host1\n127.0.0.1 target.example.com"`},
+			},
+			hostname: "-host1",
+			fqdn:     "host1\n127.0.0.1 target.example.com",
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -339,6 +375,7 @@ func TestWriteHosts(t *testing.T) {
 		inputfqdn     string
 		inputaddrs    []net.Addr
 		expectOutput  string
+		wantErr       bool
 	}{
 		{
 			name:          "empty_hosts",
@@ -403,6 +440,46 @@ func TestWriteHosts(t *testing.T) {
 			inputaddrs:    []net.Addr{testAddr{"10.0.0.10/16"}},
 			expectOutput:  "127.0.0.1 pre-existing.host.com" + newline + "169.254.169.254 metadata.google.internal # Added by Google" + newline + "10.0.0.10 tc1.example.com tc1   # Added by Google" + newline,
 		},
+		{
+			name:          "reject_newline_in_fqdn",
+			cfg:           &cfg.Sections{Unstable: &cfg.Unstable{}},
+			inputhosts:    "127.0.0.1 localhost" + newline,
+			inputhostname: "tc1",
+			inputfqdn:     "tc1.example.com\n127.0.0.1 spoofed.example.com",
+			inputaddrs:    []net.Addr{testAddr{"10.0.0.10/16"}},
+			expectOutput:  "127.0.0.1 localhost" + newline,
+			wantErr:       true,
+		},
+		{
+			name:          "reject_space_in_hostname",
+			cfg:           &cfg.Sections{Unstable: &cfg.Unstable{}},
+			inputhosts:    "127.0.0.1 localhost" + newline,
+			inputhostname: "tc1 extra",
+			inputfqdn:     "tc1.example.com",
+			inputaddrs:    []net.Addr{testAddr{"10.0.0.10/16"}},
+			expectOutput:  "127.0.0.1 localhost" + newline,
+			wantErr:       true,
+		},
+		{
+			name:          "reject_newline_in_alias",
+			cfg:           &cfg.Sections{Unstable: &cfg.Unstable{AdditionalAliases: "tc2\n127.0.0.1 spoofed"}},
+			inputhosts:    "127.0.0.1 localhost" + newline,
+			inputhostname: "tc1",
+			inputfqdn:     "tc1.example.com",
+			inputaddrs:    []net.Addr{testAddr{"10.0.0.10/16"}},
+			expectOutput:  "127.0.0.1 localhost" + newline,
+			wantErr:       true,
+		},
+		{
+			name:          "reject_mds_alias",
+			cfg:           &cfg.Sections{Unstable: &cfg.Unstable{AdditionalAliases: "METADATA.GOOGLE.INTERNAL."}},
+			inputhosts:    "127.0.0.1 localhost" + newline,
+			inputhostname: "tc1",
+			inputfqdn:     "tc1.example.com",
+			inputaddrs:    []net.Addr{testAddr{"10.0.0.10/16"}},
+			expectOutput:  "127.0.0.1 localhost" + newline,
+			wantErr:       true,
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -418,8 +495,9 @@ func TestWriteHosts(t *testing.T) {
 			if err = testfile.Close(); err != nil {
 				t.Fatalf("testfile.Close() = %v, want nil", err)
 			}
-			if err := writeHosts(context.Background(), tc.inputhostname, tc.inputfqdn, hostsfile, tc.inputaddrs); err != nil {
-				t.Fatalf("writeHosts(context.Background(), %q, %q, %q, %q) = %v, want nil", tc.inputhostname, tc.inputfqdn, hostsfile, tc.inputaddrs, err)
+			err = writeHosts(context.Background(), tc.inputhostname, tc.inputfqdn, hostsfile, tc.inputaddrs)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("writeHosts(context.Background(), %q, %q, %q, %q) = %v, wantErr %t", tc.inputhostname, tc.inputfqdn, hostsfile, tc.inputaddrs, err, tc.wantErr)
 			}
 			output, err := os.ReadFile(hostsfile)
 			if err != nil {

@@ -255,16 +255,26 @@ func (p linuxClient) CPUUsage(ctx context.Context, pid int) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("error reading stat file: %w", err)
 	}
-	statsLines := strings.Fields(string(stats))
+	statStr := string(stats)
+	commEnd := strings.LastIndexByte(statStr, ')')
+	if commEnd == -1 {
+		return 0, fmt.Errorf("malformed stat file: missing closing parenthesis")
+	}
+	// Fields after "(comm)" start at field 3 (state), so utime (14), stime (15),
+	// and starttime (22) are at indices 11, 12, and 19.
+	statsFields := strings.Fields(statStr[commEnd+1:])
+	if len(statsFields) < 20 {
+		return 0, fmt.Errorf("malformed stat file: expected at least 20 fields after comm, got %d", len(statsFields))
+	}
 
 	// Read utime and stime values. The fields are not labelled, so get them
 	// as-is.
-	utime, err := strconv.ParseFloat(statsLines[13], 64)
+	utime, err := strconv.ParseFloat(statsFields[11], 64)
 	if err != nil {
 		return 0, fmt.Errorf("error parsing utime: %w", err)
 	}
 
-	stime, err := strconv.ParseFloat(statsLines[14], 64)
+	stime, err := strconv.ParseFloat(statsFields[12], 64)
 	if err != nil {
 		return 0, fmt.Errorf("error parsing stime: %w", err)
 	}
@@ -276,12 +286,15 @@ func (p linuxClient) CPUUsage(ctx context.Context, pid int) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("error reading clk time: %w", err)
 	}
+	if clkTime <= 0 {
+		return 0, fmt.Errorf("invalid clk time: %f", clkTime)
+	}
 
 	runTime := totalTimeTicks / clkTime
 
 	// Get the process start time and system uptime. These make up for the total
 	// elapsed time since the process started.
-	startTimeTicks, err := strconv.ParseFloat(statsLines[21], 64)
+	startTimeTicks, err := strconv.ParseFloat(statsFields[19], 64)
 	if err != nil {
 		return 0, fmt.Errorf("error parsing start time: %w", err)
 	}
@@ -292,13 +305,20 @@ func (p linuxClient) CPUUsage(ctx context.Context, pid int) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("error reading /proc/uptime file: %w", err)
 	}
-	uptime, err := strconv.ParseFloat(strings.Fields(string(uptimeContents))[0], 64)
+	uptimeFields := strings.Fields(string(uptimeContents))
+	if len(uptimeFields) < 1 {
+		return 0, fmt.Errorf("malformed /proc/uptime file: empty content")
+	}
+	uptime, err := strconv.ParseFloat(uptimeFields[0], 64)
 	if err != nil {
 		return 0, fmt.Errorf("error parsing /proc/uptime: %w", err)
 	}
 
 	// Time the process spent running.
 	elapsedTime := uptime - startTime
+	if elapsedTime <= 0 {
+		return 0, nil
+	}
 
 	// Divide by elapsed time.
 	return runTime / elapsedTime, nil
