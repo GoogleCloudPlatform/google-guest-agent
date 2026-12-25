@@ -229,9 +229,10 @@ func (sn *Module) WriteDropins(nics []*nic.Configuration, filePrefix string) (bo
 		}
 
 		// Only write the drop-in files for the primary NIC if the primary NIC is
-		// managed by guest-agent.
+		// managed by guest-agent. Do not emit UseMTU=true in Netplan drop-ins so
+		// Netplan's own dhcp4-overrides.use-mtu (default true) remains authoritative.
 		galog.Debugf("Writing systemd-networkd drop-in file: %s", filePath)
-		wrote, err := sn.writeEthernetConfig(nic, filePath, nic.Index == 0)
+		wrote, err := sn.writeEthernetConfig(nic, filePath, ethernetConfigOptions{primary: nic.Index == 0})
 		if err != nil {
 			return changed, fmt.Errorf("error writing systemd-networkd drop-in configs: %v", err)
 		}
@@ -286,7 +287,7 @@ func (sn *Module) Setup(ctx context.Context, opts *service.Options, forceReload 
 
 		filePath := sn.networkFile(nic.Interface.Name())
 
-		wroteEthernet, err := sn.writeEthernetConfig(nic, filePath, nic.Index == 0)
+		wroteEthernet, err := sn.writeEthernetConfig(nic, filePath, ethernetConfigOptions{primary: nic.Index == 0, useMTU: true})
 		if err != nil {
 			return fmt.Errorf("error writing network configs: %v", err)
 		}
@@ -548,10 +549,22 @@ func (sn *Module) writeVlanConfig(vic *ethernet.VlanInterface) (bool, error) {
 	return (wroteNetwork || wroteNetdev), nil
 }
 
-// writeEthernetConfig writes the systemd config for all the provided interfaces
-// in the provided directory using the given priority.
-func (sn *Module) writeEthernetConfig(nic *nic.Configuration, filePath string, primary bool) (bool, error) {
-	galog.Debugf("Writeing systemd-networkd network config for %s.", nic.Interface.Name())
+// boolPtr returns a pointer to the provided boolean value.
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+type ethernetConfigOptions struct {
+	primary bool
+	useMTU  bool
+}
+
+// writeEthernetConfig writes the systemd config for the provided interface to
+// filePath. When opts.useMTU is true, [DHCPv4] UseMTU=true is set so
+// systemd-networkd applies the DHCP-advertised VPC MTU instead of leaving the
+// link at 1500.
+func (sn *Module) writeEthernetConfig(nic *nic.Configuration, filePath string, opts ethernetConfigOptions) (bool, error) {
+	galog.Debugf("Writing systemd-networkd network config for %s.", nic.Interface.Name())
 
 	dhcpIpv6 := map[bool]string{true: "yes", false: "ipv4"}
 	dhcp := dhcpIpv6[nic.SupportsIPv6]
@@ -562,12 +575,25 @@ func (sn *Module) writeEthernetConfig(nic *nic.Configuration, filePath string, p
 		Network: networkdNetworkConfig{DHCP: dhcp, DNSDefaultRoute: true, VLANS: nic.VlanNames()},
 	}
 
+	var dhcpv4 *networkdDHCPConfig
+
 	// We are only interested on DHCP offered routes on the primary nic, ignore it
 	// for the secondary ones.
-	if !primary {
+	if !opts.primary {
 		data.Network.DNSDefaultRoute = false
-		data.DHCPv4 = &networkdDHCPConfig{RoutesToDNS: false, RoutesToNTP: false}
+		dhcpv4 = &networkdDHCPConfig{
+			RoutesToDNS: boolPtr(false),
+			RoutesToNTP: boolPtr(false),
+		}
 	}
+
+	if opts.useMTU {
+		if dhcpv4 == nil {
+			dhcpv4 = &networkdDHCPConfig{}
+		}
+		dhcpv4.UseMTU = boolPtr(true)
+	}
+	data.DHCPv4 = dhcpv4
 
 	wrote, err := data.write(filePath)
 	if err != nil {
@@ -766,8 +792,8 @@ func (sn *Module) WriteNetplanVlanDropins(prefix string, nics []*nic.Configurati
 					DHCP:            dhcp,
 				},
 				DHCPv4: &networkdDHCPConfig{
-					RoutesToDNS: false,
-					RoutesToNTP: false,
+					RoutesToDNS: boolPtr(false),
+					RoutesToNTP: boolPtr(false),
 				},
 			}
 
