@@ -32,6 +32,8 @@ import (
 	"math/big"
 	"reflect"
 
+	// allowlist:crypto/rsa
+	// allowlist:crypto/sha1
 	"github.com/GoogleCloudPlatform/galog"
 	"github.com/GoogleCloudPlatform/google-guest-agent/cmd/core_plugin/manager"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/accounts"
@@ -43,8 +45,6 @@ import (
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/reg"
 	"github.com/GoogleCloudPlatform/google-guest-agent/internal/utils/serialport"
 	"golang.org/x/sys/windows/registry"
-	// allowlist:crypto/rsa
-	// allowlist:crypto/sha1
 )
 
 const (
