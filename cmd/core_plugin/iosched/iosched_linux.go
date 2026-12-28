@@ -51,44 +51,56 @@ func NewModule(_ context.Context) *manager.Module {
 
 // moduleSetup runs the actual io scheduler setup for linux.
 func moduleSetup(ctx context.Context, _ any) error {
+	return setupIOScheduler(sysBlockPath, setDeviceScheduler)
+}
+
+func setupIOScheduler(blockPath string, setScheduler func(string) error) error {
 	galog.Debug("Initializing IO scheduler module.")
-	dir, err := os.Open(sysBlockPath)
+	dir, err := os.Open(blockPath)
 	if err != nil {
-		return fmt.Errorf("failed to open %s: %w", sysBlockPath, err)
+		return fmt.Errorf("failed to open %s: %w", blockPath, err)
 	}
 	defer dir.Close()
 
 	devs, err := dir.Readdirnames(0)
 	if err != nil {
-		return fmt.Errorf("failed to read %s: %w", sysBlockPath, err)
+		return fmt.Errorf("failed to read %s: %w", blockPath, err)
 	}
 
 	for _, dev := range devs {
 		// Detect if device is using MQ subsystem.
-		fpath := filepath.Join(sysBlockPath, dev, "mq")
+		fpath := filepath.Join(blockPath, dev, "mq")
 		if !file.Exists(fpath, file.TypeDir) {
 			galog.Debugf("Device %s has no mq entry", dev)
 			continue
 		}
 
-		schedPath := filepath.Join(sysBlockPath, dev, "queue", "scheduler")
+		schedPath := filepath.Join(blockPath, dev, "queue", "scheduler")
 		galog.V(1).Debugf("Writing scheduler file for %s to %s", dev, schedPath)
-		f, err := os.OpenFile(schedPath, os.O_WRONLY|os.O_TRUNC, 0700)
-		if err != nil {
-			return fmt.Errorf("failed to open scheduler file: %w", err)
-		}
-		defer f.Close()
-
-		data := []byte("none")
-		n, err := f.Write(data)
-		if err != nil {
-			return fmt.Errorf("failed to write to scheduler file: %w", err)
-		}
-
-		if n != len(data) {
-			return fmt.Errorf("failed to write scheduler file: %d bytes written, want %d", n, len(data))
+		if err := setScheduler(schedPath); err != nil {
+			galog.Warnf("Failed to set IO scheduler for %s: %v", dev, err)
+			continue
 		}
 	}
 	galog.Debug("Finished initializing IO scheduler module.")
+	return nil
+}
+
+func setDeviceScheduler(schedPath string) error {
+	f, err := os.OpenFile(schedPath, os.O_WRONLY|os.O_TRUNC, 0700)
+	if err != nil {
+		return fmt.Errorf("failed to open scheduler file: %w", err)
+	}
+	defer f.Close()
+
+	data := []byte("none")
+	n, err := f.Write(data)
+	if err != nil {
+		return fmt.Errorf("failed to write to scheduler file: %w", err)
+	}
+
+	if n != len(data) {
+		return fmt.Errorf("failed to write scheduler file: %d bytes written, want %d", n, len(data))
+	}
 	return nil
 }
