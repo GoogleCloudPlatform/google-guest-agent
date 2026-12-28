@@ -42,6 +42,8 @@ const (
 // Entry is the configuration entry, it indicates the key and value of the
 // entry.
 type Entry struct {
+	// indent is the leading whitespace prepended when formatting the entry.
+	indent string
 	// key is the key of the entry.
 	key string
 	// value is the value of the entry.
@@ -56,7 +58,11 @@ func NewEntry(key, value string) *Entry {
 // format returns the formatted entry string (applying the provided spacer
 // between the key and value).
 func (en *Entry) format(spacer string) string {
-	return strings.TrimSpace(fmt.Sprintf("%s%s%s", en.key, spacer, en.value))
+	formatted := strings.TrimSpace(fmt.Sprintf("%s%s%s", en.key, spacer, en.value))
+	if formatted == "" {
+		return ""
+	}
+	return en.indent + formatted
 }
 
 // Block is a group of entries that are in the same position in the file.
@@ -74,7 +80,12 @@ func NewBlock(pos Position) *Block {
 
 // Append appends an entry to the block.
 func (bl *Block) Append(key, value string) {
-	bl.entries = append(bl.entries, &Entry{key, value})
+	bl.entries = append(bl.entries, &Entry{key: key, value: value})
+}
+
+// AppendIndented appends an entry with leading indentation to the block.
+func (bl *Block) AppendIndented(indent, key, value string) {
+	bl.entries = append(bl.entries, &Entry{indent: indent, key: key, value: value})
 }
 
 // lines returns the formatted lines of the block.

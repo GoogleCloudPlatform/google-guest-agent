@@ -256,7 +256,7 @@ func TestApply(t *testing.T) {
 			data: `originalData1 value1
 originalData2 value2
 originalData3 value3`,
-			topEntries:    []Entry{{"newKey", "newValue"}},
+			topEntries:    []Entry{{key: "newKey", value: "newValue"}},
 			bottomEntries: []Entry{},
 			delimiter:     commonDelimiter,
 			want: `# start our block
@@ -272,9 +272,9 @@ originalData3 value3`,
 originalData2 value2
 originalData3 value3`,
 			topEntries: []Entry{
-				{"newKey", "newValue"},
-				{"newKey2", "newValue2"},
-				{"newKey3", "newValue3"},
+				{key: "newKey", value: "newValue"},
+				{key: "newKey2", value: "newValue2"},
+				{key: "newKey3", value: "newValue3"},
 			},
 			bottomEntries: []Entry{},
 			delimiter:     commonDelimiter,
@@ -293,7 +293,7 @@ originalData3 value3`,
 originalData2 value2
 originalData3 value3`,
 			topEntries:    []Entry{},
-			bottomEntries: []Entry{{"newKey", "newValue"}},
+			bottomEntries: []Entry{{key: "newKey", value: "newValue"}},
 			delimiter:     commonDelimiter,
 			want: `originalData1 value1
 originalData2 value2
@@ -309,9 +309,9 @@ originalData2 value2
 originalData3 value3`,
 			topEntries: []Entry{},
 			bottomEntries: []Entry{
-				{"newKey", "newValue"},
-				{"newKey2", "newValue2"},
-				{"newKey3", "newValue3"},
+				{key: "newKey", value: "newValue"},
+				{key: "newKey2", value: "newValue2"},
+				{key: "newKey3", value: "newValue3"},
 			},
 			delimiter: commonDelimiter,
 			want: `originalData1 value1
@@ -328,8 +328,8 @@ newKey3 newValue3
 			data: `originalData1 value1
 originalData2 value2
 originalData3 value3`,
-			topEntries:    []Entry{{"newKey", "newValue"}},
-			bottomEntries: []Entry{{"newKey", "newValue"}},
+			topEntries:    []Entry{{key: "newKey", value: "newValue"}},
+			bottomEntries: []Entry{{key: "newKey", value: "newValue"}},
 			delimiter:     commonDelimiter,
 			want: `# start our block
 newKey newValue
@@ -347,14 +347,14 @@ newKey newValue
 originalData2 value2
 originalData3 value3`,
 			topEntries: []Entry{
-				{"newKey", "newValue"},
-				{"newKey2", "newValue2"},
-				{"newKey3", "newValue3"},
+				{key: "newKey", value: "newValue"},
+				{key: "newKey2", value: "newValue2"},
+				{key: "newKey3", value: "newValue3"},
 			},
 			bottomEntries: []Entry{
-				{"newKey", "newValue"},
-				{"newKey2", "newValue2"},
-				{"newKey3", "newValue3"},
+				{key: "newKey", value: "newValue"},
+				{key: "newKey2", value: "newValue2"},
+				{key: "newKey3", value: "newValue3"},
 			},
 			delimiter: commonDelimiter,
 			want: `# start our block
@@ -484,6 +484,46 @@ newKey3 newValue3
 	}
 
 	data, err = os.ReadFile(filePath)
+	if err != nil {
+		t.Fatalf("Failed to read test file: %v", err)
+	}
+
+	if string(data) != want {
+		t.Errorf("Apply() = %q, want %q", string(data), want)
+	}
+}
+
+func TestApplyIndented(t *testing.T) {
+	originalData := "Port 22"
+	want := `Port 22
+# start our block
+Match all
+    Include /var/google-users.d/*
+
+# end our block`
+
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "test.txt")
+	fileMode := os.FileMode(0644)
+
+	if err := os.WriteFile(filePath, []byte(originalData), fileMode); err != nil {
+		t.Fatalf("Failed to write test file: %v", err)
+	}
+
+	opts := Options{Delimiters: &Delimiter{Start: "# start our block", End: "# end our block"}}
+	cfg := New(filePath, fileMode, opts)
+
+	bottomBlock := NewBlock(Bottom)
+	bottomBlock.Append("Match", "all")
+	bottomBlock.AppendIndented("    ", "Include", "/var/google-users.d/*")
+	bottomBlock.AppendIndented("    ", "", "")
+	cfg.AddBlock(bottomBlock)
+
+	if err := cfg.Apply(); err != nil {
+		t.Fatalf("Apply() failed: %v", err)
+	}
+
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		t.Fatalf("Failed to read test file: %v", err)
 	}

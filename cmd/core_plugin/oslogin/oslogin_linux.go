@@ -84,6 +84,9 @@ const (
 	// googleUsersIncludeGlob is the sshd_config Include glob for user configs.
 	googleUsersIncludeGlob = defaultGoogleUsersDir + "/*"
 
+	// sshdMatchIndent indents directives scoped under an sshd_config Match block.
+	sshdMatchIndent = "    "
+
 	// defaultMaxRetryCount is the default maximum number of times to retry
 	// configuration in case of retryable errors.
 	defaultMaxRetryCount = 5
@@ -649,7 +652,7 @@ func (mod *osloginModule) setupOpenSSH(desc *metadata.Descriptor, info osinfo.OS
 		// not conditionally scoped to it, then source per-user config from
 		// /var/google-users.d.
 		bottomBlock.Append("Match", "all")
-		bottomBlock.Append("Include", googleUsersIncludeGlob)
+		bottomBlock.AppendIndented(sshdMatchIndent, "Include", googleUsersIncludeGlob)
 	} else {
 		// Intentionally omit Include on older OSes (Debian < 11, Ubuntu < 20.04,
 		// EL < 8.6 / CentOS Linux 8, SLES/openSUSE Leap < 15.3) whose OpenSSH
@@ -666,7 +669,7 @@ func (mod *osloginModule) setupOpenSSH(desc *metadata.Descriptor, info osinfo.OS
 		block.Append("ChallengeResponseAuthentication", "yes")
 
 		bottomBlock.Append("Match", "User sa_*")
-		bottomBlock.Append("AuthenticationMethods", "publickey")
+		bottomBlock.AppendIndented(sshdMatchIndent, "AuthenticationMethods", "publickey")
 	}
 
 	if err := sshdCfg.Apply(); err != nil {
