@@ -209,7 +209,7 @@ func SaferWriteFile(ctx context.Context, content []byte, outputFile string, opts
 		return fmt.Errorf("unable to create required directories %q: %w", dir, err)
 	}
 
-	tmp, err := os.CreateTemp(dir, name+"*")
+	tmp, err := os.CreateTemp(dir, "."+name+".*")
 	if err != nil {
 		return fmt.Errorf("unable to create temporary file under %q: %w", dir, err)
 	}

@@ -493,6 +493,9 @@ func TestSaferWriteFileCleansUpTempOnRenameError(t *testing.T) {
 	if !errors.As(err, &linkErr) {
 		t.Fatalf("SaferWriteFile(%q) = %v, want *os.LinkError", blocker, err)
 	}
+	if tmpBase := filepath.Base(linkErr.Old); !strings.HasPrefix(tmpBase, ".target.") {
+		t.Errorf("SaferWriteFile(%q) temp file = %q, want prefix %q", blocker, tmpBase, ".target.")
+	}
 
 	if diff := cmp.Diff([]string{"target"}, dirEntryNames(t, dir)); diff != "" {
 		t.Errorf("SaferWriteFile(%q) left entries in %q (-want +got):\n%s", blocker, dir, diff)
