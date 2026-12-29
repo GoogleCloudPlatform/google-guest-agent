@@ -116,7 +116,7 @@ func (sn *serviceWicked) Setup(ctx context.Context, opts *service.Options, _ boo
 			galog.Debugf("Wicked config file for %s already exists (%s), skipping.", nic.Interface.Name(), fPath)
 		} else {
 			// Write the config file for the current NIC.
-			if err := sn.writeEthernetConfig(nic, fPath); err != nil {
+			if err := sn.writeEthernetConfig(ctx, nic, fPath); err != nil {
 				return err
 			}
 
@@ -130,7 +130,7 @@ func (sn *serviceWicked) Setup(ctx context.Context, opts *service.Options, _ boo
 		for _, vic := range nic.VlanInterfaces {
 			fPath := sn.ifcfgFilePath(vic.InterfaceName())
 
-			if err := sn.writeVlanConfig(vic, priority, fPath); err != nil {
+			if err := sn.writeVlanConfig(ctx, vic, priority, fPath); err != nil {
 				return err
 			}
 
@@ -179,8 +179,12 @@ func (sn *serviceWicked) ifcfgFilePath(iface string) string {
 }
 
 // writeVlanConfig writes the wicked config file for the provided VLAN.
-func (sn *serviceWicked) writeVlanConfig(vic *ethernet.VlanInterface, priority int, filePath string) error {
+func (sn *serviceWicked) writeVlanConfig(ctx context.Context, vic *ethernet.VlanInterface, priority int, filePath string) error {
 	galog.Debugf("Writing wicked VLAN config file for %s.", vic.InterfaceName())
+
+	if !file.Exists(sn.configDir, file.TypeDir) {
+		return fmt.Errorf("wicked config directory %q does not exist", sn.configDir)
+	}
 
 	configLines := []string{
 		googleComment,
@@ -195,20 +199,9 @@ func (sn *serviceWicked) writeVlanConfig(vic *ethernet.VlanInterface, priority i
 		fmt.Sprintf("DHCLIENT_ROUTE_PRIORITY=%d", priority),
 	}
 
-	ifcfg, err := os.Create(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to create vlan's ifcfg file: %s; %w", filePath, err)
-	}
-	defer ifcfg.Close()
-
 	content := strings.Join(configLines, "\n")
-	writeLen, err := ifcfg.WriteString(content)
-	if err != nil {
-		return fmt.Errorf("error writing vlan's icfg file: %s; %w", filePath, err)
-	}
-
-	if writeLen != len(content) {
-		return fmt.Errorf("error writing vlan's ifcfg, wrote %d bytes, expected %d bytes", writeLen, len(content))
+	if err := file.SaferWriteFile(ctx, []byte(content), filePath, file.Options{Perm: 0644}); err != nil {
+		return fmt.Errorf("failed to write vlan's ifcfg file %q: %w", filePath, err)
 	}
 
 	galog.Debugf("Successfully wrote wicked VLAN config file for %s.", vic.InterfaceName())
@@ -277,14 +270,12 @@ func (sn *serviceWicked) cleanupVlanInterfaces(ctx context.Context, keepMe []str
 }
 
 // writeEthernetConfig writes the wicked config file for the provided NIC.
-func (sn *serviceWicked) writeEthernetConfig(nic *nic.Configuration, filePath string) error {
+func (sn *serviceWicked) writeEthernetConfig(ctx context.Context, nic *nic.Configuration, filePath string) error {
 	galog.Debugf("Writing wicked config file: %s", filePath)
 
-	ifcfg, err := os.Create(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to create wicked config file: %w", err)
+	if !file.Exists(sn.configDir, file.TypeDir) {
+		return fmt.Errorf("wicked config directory %q does not exist", sn.configDir)
 	}
-	defer ifcfg.Close()
 
 	contents := []string{
 		googleComment,
@@ -301,8 +292,8 @@ func (sn *serviceWicked) writeEthernetConfig(nic *nic.Configuration, filePath st
 		contents = append(contents, `POST_UP_SCRIPT="compat:suse:google_up.sh"`)
 	}
 
-	if _, err := ifcfg.WriteString(strings.Join(contents, "\n")); err != nil {
-		return fmt.Errorf("error wicked ifcfg file: %s: %w", nic.Interface.Name(), err)
+	if err := file.SaferWriteFile(ctx, []byte(strings.Join(contents, "\n")), filePath, file.Options{Perm: 0644}); err != nil {
+		return fmt.Errorf("failed to write wicked ifcfg file %q: %w", filePath, err)
 	}
 
 	galog.Debugf("Successfully wrote wicked config file: %s", filePath)

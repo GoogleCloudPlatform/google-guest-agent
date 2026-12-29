@@ -27,6 +27,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/galog"
 )
@@ -297,31 +298,10 @@ func CopyFile(ctx context.Context, src, dst string, opts Options) error {
 	return nil
 }
 
-// countLastNLinesBytes counts the number of bytes required to read the last n
-// lines of a file.
-func countLastNLinesBytes(f *os.File, size int64, n int) (int64, error) {
-	var result int64
-	seenLines := n
-
-	for i := size - 1; i >= 0; i-- {
-		result++
-		tmp := make([]byte, 1)
-
-		_, err := f.ReadAt(tmp, i)
-		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return -1, err
-		}
-
-		if tmp[0] == '\n' {
-			seenLines--
-		}
-
-		if seenLines == 0 {
-			break
-		}
-	}
-	return result, nil
-}
+const (
+	readLastNLinesChunkSize = 4096
+	readLastNLinesMaxBytes  = 1 << 20 // 1 MiB
+)
 
 // ReadLastNLines reads the last n lines of a file.
 func ReadLastNLines(path string, n int) ([]string, error) {
@@ -346,50 +326,56 @@ func ReadLastNLines(path string, n int) ([]string, error) {
 	if size == 0 {
 		return nil, nil
 	}
-
-	bufferSize, err := countLastNLinesBytes(f, size, n)
-	if err != nil {
-		return nil, fmt.Errorf("failed to determine last n lines size of file %q: %w", path, err)
+	if n <= 0 {
+		return []string{}, nil
 	}
 
-	buffer := make([]byte, bufferSize+1)
-	var lines []string
-	var chunk []byte
+	var chunks [][]byte
+	var totalBytes int
+	newlines := 0
+	buf := make([]byte, readLastNLinesChunkSize)
 
-	for offset := size - 1; offset >= 0; offset -= bufferSize {
-		start := offset - bufferSize
-		if start < 0 {
-			start = 0
+	minOffset := max(int64(0), size-readLastNLinesMaxBytes)
+	for offset := size; offset > minOffset && newlines < n; {
+		readSize := min(int64(len(buf)), offset-minOffset)
+		offset -= readSize
+
+		nRead, err := f.ReadAt(buf[:readSize], offset)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("failed to read file %q: %w", path, err)
+		}
+		if nRead == 0 {
+			continue
 		}
 
-		readSize := int(offset - start + 1)
-
-		_, err := f.ReadAt(buffer[:readSize], start)
-		if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, err
-		}
-
-		for i := readSize - 1; i >= 0; i-- {
-			if buffer[i] == '\n' {
-				lines = append([]string{string(chunk)}, lines...)
-				chunk = nil
-				if len(lines) >= n {
-					return lines, nil
+		chunk := buf[:nRead]
+		cut := 0
+		for i := nRead - 1; i >= 0; i-- {
+			if chunk[i] == '\n' {
+				newlines++
+				if newlines == n {
+					cut = i + 1
+					break
 				}
-			} else {
-				chunk = append([]byte{buffer[i]}, chunk...)
 			}
 		}
 
-		if len(chunk) > 0 {
-			lines = append([]string{string(chunk)}, lines...)
-		}
-
-		if len(lines) >= n {
-			return lines[len(lines)-n:], nil
-		}
+		piece := make([]byte, nRead-cut)
+		copy(piece, chunk[cut:])
+		chunks = append(chunks, piece)
+		totalBytes += len(piece)
 	}
-	return lines, nil
+
+	if totalBytes == 0 && newlines == 0 {
+		return nil, nil
+	}
+
+	data := make([]byte, 0, totalBytes)
+	for i := len(chunks) - 1; i >= 0; i-- {
+		data = append(data, chunks[i]...)
+	}
+
+	return strings.Split(string(data), "\n"), nil
 }
 
 // UpdateSymlink updates symlink to new target if pointing to incorrect path.
