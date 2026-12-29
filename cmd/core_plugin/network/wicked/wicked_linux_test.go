@@ -564,6 +564,37 @@ func TestSetup(t *testing.T) {
 			if (err == nil) == tc.wantErr {
 				t.Errorf("Setup() = %v, want error: %v", err, tc.wantErr)
 			}
+			if !tc.wantErr && tc.createConfigDir {
+				entries, err := os.ReadDir(svc.configDir)
+				if err != nil {
+					t.Fatalf("os.ReadDir(%q) = %v", svc.configDir, err)
+				}
+				var wantCount int
+				for _, n := range tc.opts.FilteredNICConfigs() {
+					if !n.ShouldManage() {
+						continue
+					}
+					wantCount++
+					data, err := os.ReadFile(svc.ifcfgFilePath(n.Interface.Name()))
+					if err != nil {
+						t.Errorf("os.ReadFile(%q) = %v, want nil", svc.ifcfgFilePath(n.Interface.Name()), err)
+					} else if !strings.HasPrefix(string(data), googleComment) {
+						t.Errorf("Setup() config for %s = %q, want prefix %q", n.Interface.Name(), data, googleComment)
+					}
+					for _, v := range n.VlanInterfaces {
+						wantCount++
+						data, err := os.ReadFile(svc.ifcfgFilePath(v.InterfaceName()))
+						if err != nil {
+							t.Errorf("os.ReadFile(%q) = %v, want nil", svc.ifcfgFilePath(v.InterfaceName()), err)
+						} else if !strings.HasPrefix(string(data), googleComment) {
+							t.Errorf("Setup() vlan config for %s = %q, want prefix %q", v.InterfaceName(), data, googleComment)
+						}
+					}
+				}
+				if len(entries) != wantCount {
+					t.Errorf("Setup() left %d files in %q, want %d", len(entries), svc.configDir, wantCount)
+				}
+			}
 		})
 	}
 }
