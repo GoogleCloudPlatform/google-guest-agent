@@ -20,6 +20,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 type command struct {
@@ -126,7 +128,7 @@ func TestCommandSpecFailure(t *testing.T) {
 	tests := []struct {
 		name          string
 		spec          CommandSpec
-		data          commandData
+		data          any
 		command       string
 		result        string
 		internalError error
@@ -157,15 +159,125 @@ func TestCommandSpecFailure(t *testing.T) {
 			command: "echoxx foobar",
 			result:  "invalid data foobar",
 		},
+		{
+			name:          "malformed_command_template",
+			spec:          CommandSpec{"echo {{.Data", "failed to echo {{.Data}}"},
+			data:          commandData{"foobar"},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			name:          "malformed_error_template",
+			spec:          CommandSpec{"echo ok", "failed {{.Data"},
+			data:          commandData{"foobar"},
+			internalError: ErrTemplateError,
+		},
+		{
+			name:          "empty_rendered_command",
+			spec:          CommandSpec{"{{.Data}} arg", "failed to run"},
+			data:          commandData{""},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			name:          "whitespace_only_command",
+			spec:          CommandSpec{" \t\n", "failed to run"},
+			data:          commandData{"foobar"},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			name:          "whitespace_only_rendered_command",
+			spec:          CommandSpec{"{{.Data}} arg", "failed to run"},
+			data:          commandData{"   "},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			name:          "missing_map_key_command",
+			spec:          CommandSpec{"echo {{.Missing}}", "failed to run"},
+			data:          map[string]string{},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			name:          "missing_map_key_error",
+			spec:          CommandSpec{"echo ok", "failed {{.Missing}}"},
+			data:          map[string]string{},
+			internalError: ErrTemplateError,
+		},
+		{
+			name:          "control_block_rejected",
+			spec:          CommandSpec{"echo {{if .Data}}{{.Data}}{{end}}", "failed to run"},
+			data:          commandData{"foobar"},
+			internalError: ErrCommandTemplate,
+		},
+		{
+			name:          "variable_decl_rejected",
+			spec:          CommandSpec{"{{$x := .Data}} echo {{$x}}", "failed to run"},
+			data:          commandData{"foobar"},
+			internalError: ErrCommandTemplate,
+		},
 	}
 
 	for _, curr := range tests {
 		t.Run(curr.name, func(t *testing.T) {
-			err := curr.spec.WithContext(context.Background(), curr.data)
+			err := curr.spec.WithContext(t.Context(), curr.data)
 			if curr.internalError != nil && err != curr.internalError {
-				t.Errorf("RunQuiet(%v) = %v, want: %v", curr.data, err, curr.internalError)
+				t.Errorf("WithContext(t.Context(), %v) = %v, want %v", curr.data, err, curr.internalError)
 			} else if err == nil {
-				t.Errorf("RunQuiet(%v) = %v, want: non-nil", curr.data, err)
+				t.Errorf("WithContext(t.Context(), %v) = nil, want non-nil error", curr.data)
+			}
+		})
+	}
+}
+
+func TestCommandFormat(t *testing.T) {
+	type commandData struct {
+		Data string
+	}
+
+	tests := []struct {
+		name string
+		cmd  string
+		data commandData
+		want []string
+	}{
+		{
+			name: "preserves_spaces_in_interpolated_value",
+			cmd:  "ip link delete {{.Data}}",
+			data: commandData{"eth0 dev --extra"},
+			want: []string{"ip", "link", "delete", "eth0 dev --extra"},
+		},
+		{
+			name: "spaces_inside_template_action",
+			cmd:  "echo {{ .Data }}",
+			data: commandData{"a b"},
+			want: []string{"echo", "a b"},
+		},
+		{
+			name: "prefix_and_braces_in_action",
+			cmd:  `echo key={{printf "a}}b"}} val={{.Data}}`,
+			data: commandData{"x y"},
+			want: []string{"echo", "key=a}}b", "val=x y"},
+		},
+		{
+			name: "rune_literals_and_comments",
+			cmd:  `echo {{/* " */}} {{printf "%c" '"'}} arg {{printf "%c" '"'}}`,
+			data: commandData{},
+			want: []string{"echo", `"`, "arg", `"`},
+		},
+		{
+			name: "leading_trailing_and_repeated_whitespace",
+			cmd:  "  echo \t  {{.Data}}  \n",
+			data: commandData{"a b"},
+			want: []string{"echo", "a b"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (CommandSpec{Command: tc.cmd}).commandFormat(tc.data)
+			if err != nil {
+				t.Fatalf("commandFormat(%q, %+v) = %v, want nil", tc.cmd, tc.data, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("commandFormat(%q, %+v) returned diff (-want +got):\n%s", tc.cmd, tc.data, diff)
 			}
 		})
 	}
