@@ -848,3 +848,92 @@ func TestRemoveWatcherWithoutRun(t *testing.T) {
 
 	eventManager.RemoveWatcher(context.Background(), testWatcher)
 }
+
+func TestRemoveReAddedWatcher(t *testing.T) {
+	if err := cfg.Load(nil); err != nil {
+		t.Fatalf("cfg.Load(nil) failed with error: %v", err)
+	}
+	ctx := context.Background()
+	eventManager := newManager()
+	timeout := 10 * time.Second
+
+	// Keeps the event manager running while the other watcher is removed.
+	keepAlive := &testRemoveWatcher{
+		watcherID: "keep-alive-watcher",
+		timeout:   time.Hour,
+	}
+	if err := eventManager.AddWatcher(ctx, keepAlive); err != nil {
+		t.Fatalf("eventManager.AddWatcher(ctx, %+v) failed unexpectedly with error: %v", keepAlive, err)
+	}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- eventManager.Run(ctx)
+	}()
+
+	// onlyKeepAliveRunning reports whether keepAlive is the only watcher left
+	// and no removal is still in progress.
+	onlyKeepAliveRunning := func() bool {
+		eventManager.removingWatcherEventsMutex.RLock()
+		defer eventManager.removingWatcherEventsMutex.RUnlock()
+		return eventManager.queue.length() == 1 && len(eventManager.removingWatcherEvents) == 0
+	}
+
+	waitFor := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("Timed out waiting for %s", desc)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	waitFor("event manager to start", onlyKeepAliveRunning)
+
+	// A watcher that is removed and later added again with the same ID must be
+	// removable again, this is what happens when OS Login is disabled, enabled
+	// and disabled again.
+	for i := 0; i < 3; i++ {
+		watcher := &testRemoveWatcher{
+			watcherID: "re-added-watcher",
+			timeout:   time.Hour,
+		}
+		if err := eventManager.AddWatcher(ctx, watcher); err != nil {
+			t.Fatalf("eventManager.AddWatcher(ctx, %+v) failed unexpectedly with error on iteration %d: %v", watcher, i, err)
+		}
+
+		removed := make(chan struct{})
+		go func() {
+			defer close(removed)
+			eventManager.RemoveWatcher(ctx, watcher)
+		}()
+
+		select {
+		case <-removed:
+		case <-time.After(timeout):
+			t.Fatalf("eventManager.RemoveWatcher(ctx, %+v) blocked on iteration %d, want it to return", watcher, i)
+		}
+
+		waitFor("removed watcher to finish", onlyKeepAliveRunning)
+	}
+
+	eventManager.watchersMutex.RLock()
+	gotEvents := len(eventManager.watcherEvents)
+	eventManager.watchersMutex.RUnlock()
+	if gotEvents != 1 {
+		t.Errorf("len(eventManager.watcherEvents) = %d after removing re-added watchers, want: 1", gotEvents)
+	}
+
+	eventManager.RemoveWatcher(ctx, keepAlive)
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Errorf("eventManager.Run(ctx) failed unexpectedly with error: %v", err)
+		}
+	case <-time.After(timeout):
+		t.Fatalf("eventManager.Run(ctx) did not return after removing all watchers")
+	}
+}

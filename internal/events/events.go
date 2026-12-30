@@ -274,9 +274,25 @@ func (m *Manager) RemoveWatcher(ctx context.Context, watcher Watcher) {
 	id := watcher.ID()
 	galog.Debugf("Got a request to remove watcher: %s", id)
 
+	// Take the watcher's event types out of watcherEvents. Left behind they
+	// would outlive the watcher, and removing a watcher added again later with
+	// the same ID would block forever signaling the stale entry, which has no go
+	// routine left to receive from its removed channel.
+	var removing, remaining []*WatcherEventType
+
 	m.watchersMutex.Lock()
 	_, found := m.watchersMap[id]
 	delete(m.watchersMap, id)
+	if found {
+		for _, curr := range m.watcherEvents {
+			if curr.watcher.ID() == id {
+				removing = append(removing, curr)
+			} else {
+				remaining = append(remaining, curr)
+			}
+		}
+		m.watcherEvents = remaining
+	}
 	m.watchersMutex.Unlock()
 
 	if !found {
@@ -284,19 +300,21 @@ func (m *Manager) RemoveWatcher(ctx context.Context, watcher Watcher) {
 		return
 	}
 
-	for _, curr := range m.watcherEvents {
+	// If we are not running the watcher was never started, there's nothing to
+	// signal and no watcher completion to wait for.
+	if !m.running.Load() {
+		return
+	}
+
+	for _, curr := range removing {
 		if _, found := m.removingWatcherEvents[curr.evType]; found {
 			galog.Debugf("Watcher(%s) is being removed, skipping removal request: %s", id, curr.evType)
 			continue
 		}
 
-		if curr.watcher.ID() == id {
-			m.removingWatcherEvents[curr.evType] = true
-			galog.Debugf("Removing watcher: %s, event type: %s", id, curr.evType)
-			if m.running.Load() {
-				curr.removed <- true
-			}
-		}
+		m.removingWatcherEvents[curr.evType] = true
+		galog.Debugf("Removing watcher: %s, event type: %s", id, curr.evType)
+		curr.removed <- true
 	}
 }
 
