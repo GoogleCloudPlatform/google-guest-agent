@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,37 +93,67 @@ func TestHealthCheck(t *testing.T) {
 		name           string
 		want           *pcpb.Status
 		status         acpb.CurrentPluginStates_StatusValue
+		statusFail     bool
+		statusFailOnce bool
 		wantStatusCall bool
 		wantCmd        string
+		wantEvents     []acpb.PluginEventMessage_PluginEventType
+		wantState      acpb.CurrentPluginStates_StatusValue
 	}{
 		{
 			name:           "success",
 			want:           &pcpb.Status{Code: 0, Results: []string{"running ok"}},
 			wantStatusCall: true,
 			status:         acpb.CurrentPluginStates_RUNNING,
+			wantState:      acpb.CurrentPluginStates_RUNNING,
 		},
 		{
 			name:           "stopping_plugin",
 			wantStatusCall: false,
 			status:         acpb.CurrentPluginStates_STOPPING,
+			wantState:      acpb.CurrentPluginStates_STOPPING,
 		},
 		{
 			name:           "stopped_plugin",
 			wantStatusCall: false,
 			status:         acpb.CurrentPluginStates_STOPPED,
+			wantState:      acpb.CurrentPluginStates_STOPPED,
 		},
 		{
 			name:           "failure",
+			statusFail:     true,
 			wantCmd:        "startbinary",
 			wantStatusCall: true,
 			status:         acpb.CurrentPluginStates_RUNNING,
+			// The relaunch also fails because the fake server keeps failing health
+			// checks.
+			wantEvents: []acpb.PluginEventMessage_PluginEventType{acpb.PluginEventMessage_PLUGIN_CRASHED, acpb.PluginEventMessage_PLUGIN_START_FAILED},
+			wantState:  acpb.CurrentPluginStates_CRASHED,
+		},
+		{
+			name:           "transient_failure_passes_recheck",
+			statusFailOnce: true,
+			wantStatusCall: true,
+			status:         acpb.CurrentPluginStates_RUNNING,
+			wantState:      acpb.CurrentPluginStates_RUNNING,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var gotEvents []acpb.PluginEventMessage_PluginEventType
+			origNotify := notifyEvent
+			t.Cleanup(func() { notifyEvent = origNotify })
+			notifyEvent = func(_ context.Context, event *acpb.PluginEventMessage) error {
+				mu.Lock()
+				defer mu.Unlock()
+				gotEvents = append(gotEvents, event.GetEventType())
+				return nil
+			}
+
 			fakeRunner := setupFakeRunner(t)
-			ts := &testPluginServer{ctrs: make(map[string]int), statusFail: test.want == nil}
+			ts := &testPluginServer{ctrs: make(map[string]int), statusFail: test.statusFail, statusFailOnce: test.statusFailOnce}
 			addr := filepath.Join(t.TempDir(), "A_12.sock")
 			cfg.Retrieve().Plugin.SocketConnectionsDir = filepath.Dir(addr)
 			startTestServer(t, ts, udsProtocol, addr)
@@ -143,6 +174,17 @@ func TestHealthCheck(t *testing.T) {
 
 			if ts.statusCalled != test.wantStatusCall {
 				t.Errorf("ts.statusCalled = %t, want %t", ts.statusCalled, test.wantStatusCall)
+			}
+
+			if got := p.State(); got != test.wantState {
+				t.Errorf("p.State() = %v, want %v", got, test.wantState)
+			}
+
+			eventWg.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if diff := cmp.Diff(test.wantEvents, gotEvents); diff != "" {
+				t.Errorf("pm.healthCheck(ctx) sent events diff (-want +got):\n%s", diff)
 			}
 		})
 	}
