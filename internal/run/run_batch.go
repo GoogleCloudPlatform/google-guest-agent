@@ -21,6 +21,9 @@ import (
 	"fmt"
 	"strings"
 	"text/template"
+	"text/template/parse"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/galog"
 )
@@ -38,11 +41,17 @@ var (
 // CommandSpec defines a Command template and an Error template. The data
 // structure to be used with the templates is up to the user to define.
 type CommandSpec struct {
-	// Command is the command template i.e: "echo '{{.MyDataString}}'".
+	// Command is a text/template string rendered into an argv slice (for
+	// example, "echo {{.MyDataString}}"). Only literal text is split on Unicode
+	// whitespace, so interpolated values containing spaces stay within a single
+	// argument (shell-style quotes are passed literally). Each argument is
+	// executed independently with missingkey=error; only literal text and plain
+	// actions (without variable declarations or control blocks such as
+	// if/range/with/template) are supported.
 	Command string
 
-	// Error is the error template, if the command fails this template is
-	// used to build the error message, i.e: "failed to parse file {{.FileName}}".
+	// Error is the error template rendered with missingkey=error when the
+	// command fails, for example "failed to parse file {{.FileName}}".
 	Error string
 }
 
@@ -60,32 +69,110 @@ func (s CommandSet) WithContext(ctx context.Context, data any) error {
 	return nil
 }
 
+// splitCommandNodes partitions a parsed template's top-level AST nodes into
+// per-argument node slices by splitting only literal TextNodes on whitespace.
+// Only literal text and plain ActionNodes (without variable declarations) are
+// accepted; unsupported top-level control blocks return ErrCommandTemplate.
+func splitCommandNodes(root *parse.ListNode) ([][]parse.Node, error) {
+	var args [][]parse.Node
+	var cur []parse.Node
+
+	for _, node := range root.Nodes {
+		switch n := node.(type) {
+		case *parse.TextNode:
+			text := n.Text
+			for len(text) > 0 {
+				r, size := utf8.DecodeRune(text)
+				if unicode.IsSpace(r) {
+					if len(cur) > 0 {
+						args = append(args, cur)
+						cur = nil
+					}
+					text = text[size:]
+					continue
+				}
+				end := size
+				for end < len(text) {
+					r, sz := utf8.DecodeRune(text[end:])
+					if unicode.IsSpace(r) {
+						break
+					}
+					end += sz
+				}
+				cur = append(cur, &parse.TextNode{
+					NodeType: parse.NodeText,
+					Text:     text[:end],
+				})
+				text = text[end:]
+			}
+		case *parse.ActionNode:
+			if n.Pipe != nil && len(n.Pipe.Decl) > 0 {
+				return nil, ErrCommandTemplate
+			}
+			cur = append(cur, n)
+		default:
+			return nil, ErrCommandTemplate
+		}
+	}
+	if len(cur) > 0 {
+		args = append(args, cur)
+	}
+	return args, nil
+}
+
 // commandFormat formats the CommandSpec's Command field. The data is passed in
 // to the template parsing and execution.
 func (c CommandSpec) commandFormat(data any) ([]string, error) {
-	if len(strings.Trim(c.Command, " ")) == 0 {
-		return nil, ErrCommandTemplate
-	}
-
-	tmpl, err := template.New("").Parse(c.Command)
+	tmpl, err := template.New("").Option("missingkey=error").Parse(c.Command)
 	if err != nil {
 		galog.Debugf("Error parsing command format: %v", err)
 		return nil, ErrCommandTemplate
 	}
 
-	var buffer bytes.Buffer
-	if err := tmpl.Execute(&buffer, data); err != nil {
-		galog.Debugf("Error executing command format: %v", err)
+	argNodes, err := splitCommandNodes(tmpl.Tree.Root)
+	if err != nil || len(argNodes) == 0 {
 		return nil, ErrCommandTemplate
 	}
 
-	return strings.Split(buffer.String(), " "), nil
+	tokens := make([]string, len(argNodes))
+	var buffer bytes.Buffer
+	for i, nodes := range argNodes {
+		argTmpl, err := tmpl.Clone()
+		if err != nil {
+			galog.Debugf("Error cloning command template: %v", err)
+			return nil, ErrCommandTemplate
+		}
+		argTree := &parse.Tree{
+			Name: tmpl.Name(),
+			Root: &parse.ListNode{
+				NodeType: parse.NodeList,
+				Nodes:    nodes,
+			},
+		}
+		if _, err := argTmpl.AddParseTree(tmpl.Name(), argTree); err != nil {
+			galog.Debugf("Error building argument template: %v", err)
+			return nil, ErrCommandTemplate
+		}
+
+		buffer.Reset()
+		if err := argTmpl.Execute(&buffer, data); err != nil {
+			galog.Debugf("Error executing command format: %v", err)
+			return nil, ErrCommandTemplate
+		}
+		tokens[i] = buffer.String()
+	}
+
+	if strings.TrimSpace(tokens[0]) == "" {
+		return nil, ErrCommandTemplate
+	}
+
+	return tokens, nil
 }
 
 // errorFormat formats the CommandSpec's Error field. The data is passed in to
 // the template parsing and execution.
 func (c CommandSpec) errorFormat(data any) (string, error) {
-	tmpl, err := template.New("").Parse(c.Error)
+	tmpl, err := template.New("").Option("missingkey=error").Parse(c.Error)
 	if err != nil {
 		galog.Debugf("Error parsing error format: %v", err)
 		return "", ErrTemplateError
